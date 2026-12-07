@@ -89,7 +89,6 @@ class MainActivity : AppCompatActivity() {
             setPadding(64, 40, 64, 48)
         }
 
-        // Batasi lebar konten menu di landscape agar rapi & nyaman dibaca
         val screenWidth = resources.displayMetrics.widthPixels
         val contentWidth = (screenWidth * 0.72f).toInt().coerceAtLeast(600)
 
@@ -107,14 +106,13 @@ class MainActivity : AppCompatActivity() {
         }
 
         val subtitle = TextView(this).apply {
-            text = "v1.2 • Landscape Mode & Pause System"
+            text = "v1.2 • Landscape, Pause & 3s Ready"
             textSize = 13f
             setTextColor(Color.LTGRAY)
             gravity = Gravity.CENTER
             setPadding(0, 4, 0, 28)
         }
 
-        // Tombol Aksi Utama (Sejajar horizontal di landscape)
         val actionRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
         }
@@ -142,7 +140,6 @@ class MainActivity : AppCompatActivity() {
         root.addView(subtitle)
         root.addView(actionRow)
 
-        // Bagian Pengaturan Gameplay (Speed & Offset)
         val settingsBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#161A24"))
@@ -156,7 +153,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val seekSpeed = SeekBar(this).apply {
-            max = 15 // 1.0x sampai 2.5x
+            max = 15
             progress = ((noteSpeedMultiplier - 1.0f) * 10).toInt().coerceIn(0, 15)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
@@ -200,7 +197,6 @@ class MainActivity : AppCompatActivity() {
         root.addView(createSpacer(22))
         root.addView(settingsBox)
 
-        // Daftar Lagu & Beatmap Tersimpan
         val libraryHeader = TextView(this).apply {
             text = "DAFTAR LAGU TERSIMPAN"
             textSize = 15f
@@ -213,8 +209,7 @@ class MainActivity : AppCompatActivity() {
         val savedSongs = BeatAnalyzer.getSavedSongs(this)
         if (savedSongs.isEmpty()) {
             val emptyLabel = TextView(this).apply {
-                text = "Belum ada lagu tersimpan.
-Rekam beat atau buat Auto-Beat untuk menyimpannya di sini otomatis."
+                text = "Belum ada lagu tersimpan.\nRekam beat atau buat Auto-Beat untuk menyimpannya di sini otomatis."
                 textSize = 13f
                 setTextColor(Color.GRAY)
                 setPadding(24, 28, 24, 28)
@@ -400,7 +395,7 @@ Rekam beat atau buat Auto-Beat untuk menyimpannya di sini otomatis."
     }
 
     private fun startRecordMode(uri: Uri, songTitle: String) {
-        Toast.makeText(this, "Tap = Not Biasa | Tahan = Long Note", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "Bersiap 3 detik sebelum musik mulai!", Toast.LENGTH_SHORT).show()
         launchGameView(uri, songTitle, isRecordMode = true, notes = mutableListOf())
     }
 
@@ -475,10 +470,7 @@ Rekam beat atau buat Auto-Beat untuk menyimpannya di sini otomatis."
                 } else {
                     AlertDialog.Builder(this)
                         .setTitle("Lagu Selesai!")
-                        .setMessage("$songTitle
-
-Skor Akhir: $score
-Max Combo: ${maxCombo}x")
+                        .setMessage("$songTitle\n\nSkor Akhir: $score\nMax Combo: ${maxCombo}x")
                         .setPositiveButton("Main Lagi") { _, _ ->
                             notes.forEach {
                                 it.hit = false

@@ -5,6 +5,7 @@ import android.graphics.*
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.view.MotionEvent
@@ -12,6 +13,7 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.min
 
 class GameView(
@@ -30,6 +32,13 @@ class GameView(
     @Volatile private var isPaused = false
     private var mediaPlayer: MediaPlayer? = null
     private val vibrator = context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+
+    // Jeda persiapan 3 detik sebelum lagu dimulai
+    private val countdownDurationMs = 3000L
+    @Volatile private var isCountingDown = true
+    private var countdownStartTimeMs = 0L
+    private var countdownPausedElapsedMs = 0L
+    private var goFlashAlpha = 0
 
     private val laneColors = intArrayOf(
         Color.parseColor("#00E676"), // Hijau
@@ -78,7 +87,6 @@ class GameView(
     }
 
     private fun calculateLayoutDimensions(w: Int, h: Int) {
-        // Jalur dibuat rapat & proporsional di tengah layar landscape
         val boardWidth = (w * 0.48f).coerceIn(h * 0.65f, w * 0.64f)
         boardLeft = (w - boardWidth) / 2f
         boardRight = boardLeft + boardWidth
@@ -95,7 +103,6 @@ class GameView(
                 setOnCompletionListener {
                     stopGame(completed = true)
                 }
-                start()
             }
         } catch (e: Exception) {
             e.printStackTrace()
@@ -103,6 +110,10 @@ class GameView(
 
         isRunning = true
         isPaused = false
+        isCountingDown = true
+        countdownStartTimeMs = SystemClock.elapsedRealtime()
+        countdownPausedElapsedMs = 0L
+
         gameThread = Thread(this)
         gameThread?.start()
     }
@@ -112,13 +123,17 @@ class GameView(
         val currentTime = getCurrentSongTime()
         isPaused = true
 
-        try {
-            if (mediaPlayer?.isPlaying == true) {
-                mediaPlayer?.pause()
-            }
-        } catch (_: Exception) {}
+        if (isCountingDown) {
+            countdownPausedElapsedMs = (SystemClock.elapsedRealtime() - countdownStartTimeMs)
+                .coerceIn(0L, countdownDurationMs)
+        } else {
+            try {
+                if (mediaPlayer?.isPlaying == true) {
+                    mediaPlayer?.pause()
+                }
+            } catch (_: Exception) {}
+        }
 
-        // Selesaikan not tahan yang sedang direkam agar tidak nyangkut saat pause
         if (isRecordMode) {
             for (lane in 0 until 4) {
                 if (recordPressStartTime[lane] >= 0L) {
@@ -137,10 +152,14 @@ class GameView(
 
     fun resumeGame() {
         if (!isRunning || !isPaused) return
+        if (isCountingDown) {
+            countdownStartTimeMs = SystemClock.elapsedRealtime() - countdownPausedElapsedMs
+        } else {
+            try {
+                mediaPlayer?.start()
+            } catch (_: Exception) {}
+        }
         isPaused = false
-        try {
-            mediaPlayer?.start()
-        } catch (_: Exception) {}
     }
 
     override fun run() {
@@ -168,6 +187,16 @@ class GameView(
     }
 
     private fun getCurrentSongTime(): Long {
+        if (isCountingDown) {
+            val elapsed = if (isPaused) {
+                countdownPausedElapsedMs
+            } else {
+                SystemClock.elapsedRealtime() - countdownStartTimeMs
+            }
+            val remaining = (countdownDurationMs - elapsed).coerceAtLeast(0L)
+            return -remaining + audioOffsetMs
+        }
+
         val player = mediaPlayer ?: return audioOffsetMs
         val rawPos = try {
             player.currentPosition.toLong()
@@ -189,6 +218,19 @@ class GameView(
     }
 
     private fun update() {
+        if (isCountingDown) {
+            val elapsed = SystemClock.elapsedRealtime() - countdownStartTimeMs
+            if (elapsed >= countdownDurationMs) {
+                isCountingDown = false
+                goFlashAlpha = 255
+                try {
+                    mediaPlayer?.start()
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                }
+            }
+        }
+
         if (isRecordMode) return
         val currentTime = getCurrentSongTime()
 
@@ -221,20 +263,17 @@ class GameView(
     }
 
     private fun drawGame(canvas: Canvas) {
-        // Background luar
         canvas.drawColor(Color.parseColor("#0D0F14"))
 
-        // Area papan jalur di tengah layar
+        // Papan jalur di tengah layar
         paint.style = Paint.Style.FILL
         paint.color = Color.parseColor("#131720")
         canvas.drawRect(boardLeft, 0f, boardRight, height.toFloat(), paint)
 
-        // Garis tepi kiri papan
         paint.color = Color.parseColor("#2E3546")
         paint.strokeWidth = 4f
         canvas.drawLine(boardLeft, 0f, boardLeft, height.toFloat(), paint)
 
-        // Gambar 4 jalur di dalam papan tengah
         for (i in 0 until 4) {
             val left = boardLeft + (i * laneWidth)
             val right = left + laneWidth
@@ -246,12 +285,10 @@ class GameView(
                 paint.alpha = 255
             }
 
-            // Garis pemisah antar jalur
             paint.color = if (i == 3) Color.parseColor("#2E3546") else Color.parseColor("#222632")
             paint.strokeWidth = if (i == 3) 4f else 3f
             canvas.drawLine(right, 0f, right, height.toFloat(), paint)
 
-            // Tombol target di garis hitLineY
             val cx = left + (laneWidth / 2f)
             paint.style = if (lanePressed[i]) Paint.Style.FILL else Paint.Style.STROKE
             paint.strokeWidth = 7f
@@ -260,7 +297,7 @@ class GameView(
             paint.style = Paint.Style.FILL
         }
 
-        // Garis horizontal zona pukul (sepanjang lebar papan tengah)
+        // Garis horizontal target pukul
         paint.color = Color.WHITE
         paint.alpha = 90
         paint.strokeWidth = 4f
@@ -337,7 +374,7 @@ class GameView(
             }
         }
 
-        // HUD Sisi Kiri (Skor & Combo / Info Rekam)
+        // HUD Sisi Kiri
         paint.textAlign = Paint.Align.LEFT
         paint.color = Color.WHITE
         paint.textSize = 40f
@@ -363,7 +400,7 @@ class GameView(
             }
         }
 
-        // HUD Sisi Kanan (Tombol PAUSE & SELESAI khusus mode rekam)
+        // HUD Sisi Kanan
         paint.textAlign = Paint.Align.RIGHT
         paint.color = Color.parseColor("#FFD740")
         paint.textSize = 36f
@@ -375,7 +412,37 @@ class GameView(
             canvas.drawText("[ SIMPAN ]", width - 36f, 145f, paint)
         }
 
-        // Teks Judgement di tengah papan
+        // Hitung mundur 3 - 2 - 1 - GO! di tengah layar
+        if (isCountingDown) {
+            val elapsed = if (isPaused) {
+                countdownPausedElapsedMs
+            } else {
+                SystemClock.elapsedRealtime() - countdownStartTimeMs
+            }
+            val remainingMs = (countdownDurationMs - elapsed).coerceAtLeast(1L)
+            val secondsLeft = ceil(remainingMs / 1000.0).toInt().coerceIn(1, 3)
+
+            paint.textAlign = Paint.Align.CENTER
+            paint.color = Color.parseColor("#FFD740")
+            paint.textSize = 34f
+            canvas.drawText("BERSIAP...", width / 2f, height * 0.34f, paint)
+
+            paint.color = Color.WHITE
+            paint.textSize = 130f
+            canvas.drawText("$secondsLeft", width / 2f, height * 0.54f, paint)
+        } else if (goFlashAlpha > 0) {
+            paint.textAlign = Paint.Align.CENTER
+            paint.color = Color.parseColor("#00E676")
+            paint.alpha = goFlashAlpha
+            paint.textSize = 96f
+            canvas.drawText("GO!", width / 2f, height * 0.48f, paint)
+            paint.alpha = 255
+            if (!isPaused) {
+                goFlashAlpha = (goFlashAlpha - 14).coerceAtLeast(0)
+            }
+        }
+
+        // Teks Judgement
         if (judgementAlpha > 0 && !isRecordMode) {
             paint.textAlign = Paint.Align.CENTER
             paint.color = lastJudgementColor
@@ -388,7 +455,7 @@ class GameView(
             }
         }
 
-        // Overlay gelap tipis saat game di-pause
+        // Overlay gelap saat Pause
         if (isPaused) {
             paint.style = Paint.Style.FILL
             paint.color = Color.argb(145, 0, 0, 0)
@@ -410,13 +477,11 @@ class GameView(
             val x = event.getX(pointerIndex)
             val y = event.getY(pointerIndex)
 
-            // Cek tombol [ PAUSE ] di pojok kanan atas
             if (y < 110f && x > width - 260f) {
                 pauseGame()
                 return true
             }
 
-            // Cek tombol [ SIMPAN ] di bawah tombol pause (khusus Mode Rekam)
             if (isRecordMode && y in 110f..185f && x > width - 260f) {
                 stopGame(completed = true)
                 return true
@@ -440,7 +505,7 @@ class GameView(
             for (lane in 0 until 4) {
                 if (lanePressed[lane] && !newPressed[lane] && recordPressStartTime[lane] >= 0L) {
                     val startTime = recordPressStartTime[lane]
-                    val holdDuration = currentTime - startTime
+                    val holdDuration = (currentTime - startTime).coerceAtLeast(0L)
                     val finalDuration = if (holdDuration >= 220L) holdDuration else 0L
                     recordedNotes.add(NoteData(startTime, lane, finalDuration))
                     recordPressStartTime[lane] = -1L
@@ -455,9 +520,10 @@ class GameView(
     }
 
     private fun handleLaneDown(lane: Int) {
-        val currentTime = getCurrentSongTime()
-
         if (isRecordMode) {
+            // Jangan rekam ketukan selama masa hitung mundur 3 detik
+            if (isCountingDown) return
+            val currentTime = getCurrentSongTime().coerceAtLeast(0L)
             if (recordPressStartTime[lane] < 0L) {
                 recordPressStartTime[lane] = currentTime
                 triggerHaptic()
@@ -465,6 +531,7 @@ class GameView(
             return
         }
 
+        val currentTime = getCurrentSongTime()
         val targetNote = notes.firstOrNull {
             !it.hit && !it.missed && it.lane == lane && abs(it.timeMs - currentTime) <= goodWindowMs
         }
