@@ -18,7 +18,7 @@ class GameView(
     private val isRecordMode: Boolean,
     private val initialNotes: MutableList<NoteData>,
     private val audioOffsetMs: Long,
-    private val noteSpeedMultiplier: Float, // 1.0f - 2.5f
+    private val noteSpeedMultiplier: Float,
     private val onGameFinished: (score: Int, maxCombo: Int, recordedNotes: List<NoteData>?) -> Unit
 ) : SurfaceView(context), SurfaceHolder.Callback, Runnable {
 
@@ -39,7 +39,6 @@ class GameView(
     private val recordedNotes = mutableListOf<NoteData>()
     private val notes = initialNotes
 
-    // Kecepatan jatuh not menyesuaikan slider Note Speed
     private val noteTravelTimeMs = (1400f / noteSpeedMultiplier).toLong()
     private val perfectWindowMs = 80L
     private val goodWindowMs = 155L
@@ -124,24 +123,20 @@ class GameView(
         val currentTime = getCurrentSongTime()
 
         for (note in notes) {
-            // 1. Cek not biasa atau kepala Long Note yang terlewat
             if (!note.hit && !note.missed && currentTime - note.timeMs > goodWindowMs) {
                 note.missed = true
                 combo = 0
                 showJudgement("MISS", Color.GRAY)
             }
 
-            // 2. Proses Long Note yang sedang ditahan
             if (note.durationMs > 0L && note.isHolding && !note.holdCompleted) {
                 val endTime = note.timeMs + note.durationMs
                 if (currentTime >= endTime) {
-                    // Selesai menahan sampai ujung ekor!
                     note.isHolding = false
                     note.holdCompleted = true
                     score += 100
                     showJudgement("HOLD COMPLETE!", Color.parseColor("#00E676"))
                 } else if (!lanePressed[note.lane]) {
-                    // Jari dilepas sebelum ekor selesai
                     note.isHolding = false
                     note.holdCompleted = true
                     if (endTime - currentTime > 180L) {
@@ -149,7 +144,6 @@ class GameView(
                         showJudgement("RELEASED EARLY", Color.parseColor("#FF8A80"))
                     }
                 } else {
-                    // Tambah poin perlahan selama menahan
                     score += 2
                 }
             }
@@ -159,7 +153,6 @@ class GameView(
     private fun drawGame(canvas: Canvas) {
         canvas.drawColor(Color.parseColor("#0D0F14"))
 
-        // Gambar 4 jalur & tombol bawah
         for (i in 0 until 4) {
             val left = i * laneWidth
             val right = left + laneWidth
@@ -184,7 +177,6 @@ class GameView(
             paint.style = Paint.Style.FILL
         }
 
-        // Garis target pukul
         paint.color = Color.WHITE
         paint.alpha = 80
         paint.strokeWidth = 4f
@@ -209,7 +201,6 @@ class GameView(
                     val cx = (note.lane * laneWidth) + (laneWidth / 2f)
                     val radius = laneWidth * 0.34f
 
-                    // Gambar ekor Long Note jika durationMs > 0
                     if (note.durationMs > 0L) {
                         val tailProgress = 1f - (tailDiff.toFloat() / noteTravelTimeMs.toFloat())
                         val tailY = tailProgress * hitLineY
@@ -226,11 +217,9 @@ class GameView(
                         )
                         paint.alpha = 255
 
-                        // Tutup ujung ekor
                         canvas.drawCircle(cx, tailY, barHalfWidth, paint)
                     }
 
-                    // Gambar kepala not
                     paint.color = laneColors[note.lane]
                     canvas.drawCircle(cx, headY, radius, paint)
 
@@ -239,7 +228,6 @@ class GameView(
                 }
             }
         } else {
-            // Mode Rekam: Tampilkan not yang sedang ditahan maupun sudah direkam
             for (i in 0 until 4) {
                 if (lanePressed[i] && recordPressStartTime[i] >= 0L) {
                     val holdElapsed = currentTime - recordPressStartTime[i]
@@ -265,7 +253,6 @@ class GameView(
             }
         }
 
-        // HUD Atas
         paint.textAlign = Paint.Align.LEFT
         paint.color = Color.WHITE
         paint.textSize = 46f
@@ -286,13 +273,11 @@ class GameView(
             }
         }
 
-        // Tombol SELESAI di pojok kanan atas
         paint.textAlign = Paint.Align.RIGHT
         paint.color = Color.parseColor("#FF8A80")
         paint.textSize = 36f
         canvas.drawText("[ SELESAI ]", width - 40f, 88f, paint)
 
-        // Teks Judgement
         if (judgementAlpha > 0 && !isRecordMode) {
             paint.textAlign = Paint.Align.CENTER
             paint.color = lastJudgementColor
@@ -321,7 +306,6 @@ class GameView(
             handleLaneDown(lane)
         }
 
-        // Hitung ulang jari yang aktif per jalur
         val newPressed = BooleanArray(4)
         if (action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_CANCEL) {
             for (i in 0 until event.pointerCount) {
@@ -331,14 +315,12 @@ class GameView(
             }
         }
 
-        // Deteksi jari dilepas pada Mode Rekam untuk menyimpan panjang Long Note
         if (isRecordMode) {
             val currentTime = getCurrentSongTime()
             for (lane in 0 until 4) {
                 if (lanePressed[lane] && !newPressed[lane] && recordPressStartTime[lane] >= 0L) {
                     val startTime = recordPressStartTime[lane]
                     val holdDuration = currentTime - startTime
-                    // Jika ditahan > 220ms, jadikan Long Note
                     val finalDuration = if (holdDuration >= 220L) holdDuration else 0L
                     recordedNotes.add(NoteData(startTime, lane, finalDuration))
                     recordPressStartTime[lane] = -1L
@@ -410,36 +392,6 @@ class GameView(
 
             post {
                 onGameFinished(score, maxCombo, finalRecorded)
-            }
-        }
-    }
-
-    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
-
-    override fun surfaceDestroyed(holder: SurfaceHolder) {
-        stopGame(completed = false)
-    }
-}dgement = text
-        lastJudgementColor = color
-        judgementAlpha = 255
-    }
-
-    fun stopGame(completed: Boolean) {
-        if (!isRunning) return
-        isRunning = false
-        try {
-            mediaPlayer?.stop()
-            mediaPlayer?.release()
-        } catch (_: Exception) {}
-        mediaPlayer = null
-
-        if (completed) {
-            post {
-                onGameFinished(
-                    score,
-                    maxCombo,
-                    if (isRecordMode) recordedNotes.toList() else null
-                )
             }
         }
     }
