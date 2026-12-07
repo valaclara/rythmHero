@@ -15,6 +15,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.min
+import kotlin.math.pow
 
 class GameView(
     context: Context,
@@ -40,12 +41,13 @@ class GameView(
     private var countdownPausedElapsedMs = 0L
     private var goFlashAlpha = 0
 
-    // Sistem Star Power 2x (0.0f .. 1.0f)
-    private var starPowerCharge = 0f
+    // Sistem Star Power 2x Otomatis (penuh setelah menekan 100 note)
+    private var starPowerNotesHit = 0
+    private val starPowerTargetNotes = 100
     private var isStarPowerActive = false
-    private val starPowerDurationMs = 8000f // 8 detik penuh saat 100%
+    private var starPowerRemainingMs = 0f
+    private val starPowerDurationMs = 8000f
     private var lastFrameRealTimeMs = 0L
-    private val starPowerBtnRect = RectF()
 
     private val laneColors = intArrayOf(
         Color.parseColor("#00E676"), // Hijau
@@ -54,12 +56,20 @@ class GameView(
         Color.parseColor("#00B0FF")  // Biru
     )
 
+    private val laneDarkColors = intArrayOf(
+        Color.parseColor("#007A3D"),
+        Color.parseColor("#990022"),
+        Color.parseColor("#998A00"),
+        Color.parseColor("#005F8C")
+    )
+
     private val lanePressed = BooleanArray(4)
+    private val laneHitFlash = IntArray(4)
     private val recordPressStartTime = LongArray(4) { -1L }
     private val recordedNotes = CopyOnWriteArrayList<NoteData>()
     private val notes = initialNotes
 
-    private val noteTravelTimeMs = (1400f / noteSpeedMultiplier).toLong()
+    private val noteTravelTimeMs = (1450f / noteSpeedMultiplier).toLong()
     private val perfectWindowMs = 80L
     private val goodWindowMs = 155L
 
@@ -71,11 +81,18 @@ class GameView(
     private var judgementAlpha = 0
 
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private var hitLineY = 0f
-    private var boardLeft = 0f
-    private var boardRight = 0f
-    private var laneWidth = 0f
-    private var noteRadius = 40f
+    private val highwayPath = Path()
+    private val railPath = Path()
+    private val holdRibbonPath = Path()
+
+    // Dimensi perspektif papan melengkung (Guitar Hero style)
+    private var centerX = 0f
+    private var topHalfWidth = 0f
+    private var bottomHalfWidth = 0f
+    private var hitLineBaseY = 0f
+    private var hitLineHalfWidth = 0f
+    private var baseNoteRadiusX = 44f
+    private val perspectivePower = 1.38f
 
     init {
         holder.addCallback(this)
@@ -95,16 +112,38 @@ class GameView(
     }
 
     private fun calculateLayoutDimensions(w: Int, h: Int) {
-        val boardWidth = (w * 0.48f).coerceIn(h * 0.65f, w * 0.64f)
-        boardLeft = (w - boardWidth) / 2f
-        boardRight = boardLeft + boardWidth
-        laneWidth = boardWidth / 4f
-        hitLineY = h * 0.82f
-        noteRadius = min(laneWidth * 0.33f, h * 0.085f)
+        centerX = w / 2f
+        topHalfWidth = (w * 0.058f).coerceAtLeast(56f)
+        bottomHalfWidth = (w * 0.31f).coerceIn(h * 0.44f, w * 0.36f)
+        hitLineBaseY = h * 0.83f
+        hitLineHalfWidth = getHalfWidthAtY(hitLineBaseY)
+        val hitLaneWidth = (hitLineHalfWidth * 2f) / 4f
+        baseNoteRadiusX = min(hitLaneWidth * 0.36f, h * 0.088f)
+    }
 
-        // Area tombol Star Power di panel kiri bawah
-        val btnRight = (boardLeft - 24f).coerceAtLeast(240f)
-        starPowerBtnRect.set(32f, h * 0.56f, btnRight, h * 0.82f)
+    private fun getHalfWidthAtY(y: Float): Float {
+        if (height <= 0) return bottomHalfWidth
+        val yNorm = (y / height.toFloat()).coerceIn(0f, 1.15f)
+        val curve = yNorm.pow(perspectivePower)
+        return topHalfWidth + (bottomHalfWidth - topHalfWidth) * curve
+    }
+
+    /**
+     * Menghitung koordinat X pada papan melengkung untuk posisi horizontal u (0.0 .. 1.0) dan ketinggian y
+     */
+    private fun getHighwayX(u: Float, y: Float): Float {
+        val halfW = getHalfWidthAtY(y)
+        return centerX + ((u - 0.5f) * 2f * halfW)
+    }
+
+    /**
+     * Sedikit lengkungan busur perspektif pada garis target pukul untuk tiap jalur (0..3)
+     */
+    private fun getTargetYForLane(lane: Int): Float {
+        val u = (lane + 0.5f) / 4f
+        val distFromCenter = abs(u - 0.5f) * 2f // 0 di tengah, 1 di tepi
+        val arcDrop = (1f - distFromCenter * distFromCenter) * (height * 0.018f)
+        return hitLineBaseY + arcDrop
     }
 
     private fun startAudioAndLoop() {
@@ -236,11 +275,14 @@ class GameView(
         } catch (_: Exception) {}
     }
 
-    private fun activateStarPower() {
-        if (isRecordMode || isCountingDown || isStarPowerActive) return
-        if (starPowerCharge >= 0.50f) {
+    private fun registerNoteHitForStarPower() {
+        if (isRecordMode || isStarPowerActive) return
+        starPowerNotesHit++
+        if (starPowerNotesHit >= starPowerTargetNotes) {
+            starPowerNotesHit = starPowerTargetNotes
             isStarPowerActive = true
-            triggerHaptic(45L)
+            starPowerRemainingMs = starPowerDurationMs
+            triggerHaptic(55L)
             showJudgement("★ STAR POWER 2X! ★", Color.parseColor("#00E5FF"))
         }
     }
@@ -259,14 +301,20 @@ class GameView(
             }
         }
 
+        for (i in 0 until 4) {
+            if (laneHitFlash[i] > 0) {
+                laneHitFlash[i] = (laneHitFlash[i] - 18).coerceAtLeast(0)
+            }
+        }
+
         if (isRecordMode) return
 
-        // Kurangi energi Star Power secara bertahap saat aktif
         if (isStarPowerActive && !isCountingDown) {
-            starPowerCharge -= (dtMs.toFloat() / starPowerDurationMs)
-            if (starPowerCharge <= 0f) {
-                starPowerCharge = 0f
+            starPowerRemainingMs -= dtMs.toFloat()
+            if (starPowerRemainingMs <= 0f) {
+                starPowerRemainingMs = 0f
                 isStarPowerActive = false
+                starPowerNotesHit = 0
             }
         }
 
@@ -286,9 +334,6 @@ class GameView(
                     note.isHolding = false
                     note.holdCompleted = true
                     score += 100 * multiplier
-                    if (!isStarPowerActive) {
-                        starPowerCharge = (starPowerCharge + 0.10f).coerceAtMost(1f)
-                    }
                     showJudgement(
                         if (isStarPowerActive) "HOLD 2X! +200" else "HOLD COMPLETE!",
                         Color.parseColor("#00E676")
@@ -307,51 +352,186 @@ class GameView(
         }
     }
 
-    private fun drawGame(canvas: Canvas) {
-        canvas.drawColor(Color.parseColor("#0D0F14"))
+    private fun drawCurvedHighway(canvas: Canvas) {
+        val steps = 28
+        val h = height.toFloat()
 
-        // Papan jalur di tengah layar (menyala cyan saat Star Power 2x aktif)
+        // 1. Bentuk badan papan melengkung (trapesium cekung 3D)
+        highwayPath.reset()
+        highwayPath.moveTo(getHighwayX(0f, 0f), 0f)
+        for (s in 1..steps) {
+            val y = (h * s) / steps.toFloat()
+            highwayPath.lineTo(getHighwayX(0f, y), y)
+        }
+        for (s in steps downTo 0) {
+            val y = (h * s) / steps.toFloat()
+            highwayPath.lineTo(getHighwayX(1f, y), y)
+        }
+        highwayPath.close()
+
         paint.style = Paint.Style.FILL
-        paint.color = if (isStarPowerActive) Color.parseColor("#11212B") else Color.parseColor("#131720")
-        canvas.drawRect(boardLeft, 0f, boardRight, height.toFloat(), paint)
+        paint.color = if (isStarPowerActive) Color.parseColor("#0B1922") else Color.parseColor("#090B10")
+        canvas.drawPath(highwayPath, paint)
 
-        paint.color = if (isStarPowerActive) Color.parseColor("#00E5FF") else Color.parseColor("#2E3546")
-        paint.strokeWidth = if (isStarPowerActive) 6f else 4f
-        canvas.drawLine(boardLeft, 0f, boardLeft, height.toFloat(), paint)
+        // 2. Sorotan jalur saat ditekan
+        for (lane in 0 until 4) {
+            if (lanePressed[lane]) {
+                val uLeft = lane / 4f
+                val uRight = (lane + 1) / 4f
+                railPath.reset()
+                railPath.moveTo(getHighwayX(uLeft, 0f), 0f)
+                for (s in 1..steps) {
+                    val y = (h * s) / steps.toFloat()
+                    railPath.lineTo(getHighwayX(uLeft, y), y)
+                }
+                for (s in steps downTo 0) {
+                    val y = (h * s) / steps.toFloat()
+                    railPath.lineTo(getHighwayX(uRight, y), y)
+                }
+                railPath.close()
 
-        for (i in 0 until 4) {
-            val left = boardLeft + (i * laneWidth)
-            val right = left + laneWidth
-
-            if (lanePressed[i]) {
-                paint.color = if (isStarPowerActive) Color.parseColor("#00E5FF") else laneColors[i]
-                paint.alpha = 55
-                canvas.drawRect(left, 0f, right, height.toFloat(), paint)
+                paint.style = Paint.Style.FILL
+                paint.color = if (isStarPowerActive) Color.parseColor("#00E5FF") else laneColors[lane]
+                paint.alpha = 45
+                canvas.drawPath(railPath, paint)
                 paint.alpha = 255
+            }
+        }
+
+        // 3. Garis tepi luar & pembatas 4 jalur yang melengkung halus
+        paint.style = Paint.Style.STROKE
+        for (div in 0..4) {
+            val u = div / 4f
+            val isOuterRail = (div == 0 || div == 4)
+
+            railPath.reset()
+            railPath.moveTo(getHighwayX(u, 0f), 0f)
+            for (s in 1..steps) {
+                val y = (h * s) / steps.toFloat()
+                railPath.lineTo(getHighwayX(u, y), y)
             }
 
             paint.color = when {
-                i == 3 && isStarPowerActive -> Color.parseColor("#00E5FF")
-                i == 3 -> Color.parseColor("#2E3546")
-                else -> Color.parseColor("#222632")
+                isOuterRail && isStarPowerActive -> Color.parseColor("#00E5FF")
+                isOuterRail -> Color.parseColor("#4FC3F7")
+                isStarPowerActive -> Color.parseColor("#1D4E63")
+                else -> Color.parseColor("#252B3B")
             }
-            paint.strokeWidth = if (i == 3) (if (isStarPowerActive) 6f else 4f) else 3f
-            canvas.drawLine(right, 0f, right, height.toFloat(), paint)
-
-            val cx = left + (laneWidth / 2f)
-            paint.style = if (lanePressed[i]) Paint.Style.FILL else Paint.Style.STROKE
-            paint.strokeWidth = 7f
-            paint.color = laneColors[i]
-            canvas.drawCircle(cx, hitLineY, noteRadius, paint)
-            paint.style = Paint.Style.FILL
+            paint.strokeWidth = if (isOuterRail) (if (isStarPowerActive) 7f else 5f) else 2.5f
+            canvas.drawPath(railPath, paint)
         }
 
-        // Garis horizontal target pukul
+        // 4. Garis busur target pukul melintang
+        railPath.reset()
+        val arcSteps = 20
+        for (s in 0..arcSteps) {
+            val u = s / arcSteps.toFloat()
+            val distFromCenter = abs(u - 0.5f) * 2f
+            val y = hitLineBaseY + (1f - distFromCenter * distFromCenter) * (h * 0.018f)
+            val x = getHighwayX(u, y)
+            if (s == 0) railPath.moveTo(x, y) else railPath.lineTo(x, y)
+        }
+        paint.style = Paint.Style.STROKE
         paint.color = if (isStarPowerActive) Color.parseColor("#00E5FF") else Color.WHITE
-        paint.alpha = if (isStarPowerActive) 180 else 90
+        paint.alpha = if (isStarPowerActive) 210 else 135
         paint.strokeWidth = if (isStarPowerActive) 6f else 4f
-        canvas.drawLine(boardLeft, hitLineY, boardRight, hitLineY, paint)
+        canvas.drawPath(railPath, paint)
         paint.alpha = 255
+
+        // 5. Tombol 4 Fret Perspektif (Hijau, Merah, Kuning, Biru) di garis pukul
+        for (lane in 0 until 4) {
+            val uCenter = (lane + 0.5f) / 4f
+            val targetY = getTargetYForLane(lane)
+            val cx = getHighwayX(uCenter, targetY)
+            val scale = (getHalfWidthAtY(targetY) / hitLineHalfWidth).coerceIn(0.85f, 1.15f)
+            val rx = baseNoteRadiusX * scale
+            val ry = rx * 0.64f
+
+            // Cincin luar gelap (dudukan fret)
+            paint.style = Paint.Style.FILL
+            paint.color = Color.parseColor("#151924")
+            canvas.drawOval(cx - rx * 1.12f, targetY - ry * 1.12f + 5f, cx + rx * 1.12f, targetY + ry * 1.12f + 5f, paint)
+
+            if (lanePressed[lane]) {
+                // Tombol menyala penuh saat ditekan
+                paint.color = laneColors[lane]
+                canvas.drawOval(cx - rx, targetY - ry, cx + rx, targetY + ry, paint)
+
+                paint.color = Color.WHITE
+                paint.alpha = 180
+                canvas.drawOval(cx - rx * 0.55f, targetY - ry * 0.55f, cx + rx * 0.55f, targetY + ry * 0.55f, paint)
+                paint.alpha = 255
+            } else {
+                // Cincin berwarna saat idle
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = 7f
+                paint.color = laneColors[lane]
+                canvas.drawOval(cx - rx, targetY - ry, cx + rx, targetY + ry, paint)
+
+                paint.style = Paint.Style.FILL
+                paint.color = laneDarkColors[lane]
+                paint.alpha = 90
+                canvas.drawOval(cx - rx * 0.85f, targetY - ry * 0.85f, cx + rx * 0.85f, targetY + ry * 0.85f, paint)
+                paint.alpha = 255
+            }
+
+            // Efek kilatan cahaya saat berhasil memukul not
+            if (laneHitFlash[lane] > 0) {
+                paint.style = Paint.Style.FILL
+                paint.color = Color.WHITE
+                paint.alpha = laneHitFlash[lane]
+                val burstScale = 1f + ((255 - laneHitFlash[lane]) / 255f) * 0.45f
+                canvas.drawOval(
+                    cx - rx * burstScale,
+                    targetY - ry * burstScale,
+                    cx + rx * burstScale,
+                    targetY + ry * burstScale,
+                    paint
+                )
+                paint.alpha = 255
+            }
+        }
+        paint.style = Paint.Style.FILL
+    }
+
+    private fun drawPerspectiveNote(
+        canvas: Canvas,
+        lane: Int,
+        y: Float,
+        alpha: Int = 255
+    ) {
+        val uCenter = (lane + 0.5f) / 4f
+        val cx = getHighwayX(uCenter, y)
+        val scale = (getHalfWidthAtY(y) / hitLineHalfWidth).coerceIn(0.16f, 1.25f)
+        val rx = baseNoteRadiusX * scale * 0.94f
+        val ry = rx * 0.62f
+        val thickness = (10f * scale).coerceAtLeast(2f)
+
+        paint.style = Paint.Style.FILL
+
+        // Sisi bawah 3D puck (ketebalan not)
+        paint.color = laneDarkColors[lane]
+        paint.alpha = alpha
+        canvas.drawOval(cx - rx, y - ry + thickness, cx + rx, y + ry + thickness, paint)
+
+        // Permukaan atas not berwarna
+        paint.color = laneColors[lane]
+        paint.alpha = alpha
+        canvas.drawOval(cx - rx, y - ry, cx + rx, y + ry, paint)
+
+        // Bagian tengah putih / cyan bercahaya
+        paint.color = if (isStarPowerActive) Color.parseColor("#E0F7FA") else Color.WHITE
+        paint.alpha = alpha
+        canvas.drawOval(cx - rx * 0.48f, y - ry * 0.48f, cx + rx * 0.48f, y + ry * 0.48f, paint)
+        paint.alpha = 255
+    }
+
+    private fun drawGame(canvas: Canvas) {
+        // Latar panggung gelap dengan sedikit nuansa biru panggung
+        canvas.drawColor(Color.parseColor("#0B0E17"))
+
+        // Gambar papan melengkung & 4 fret target
+        drawCurvedHighway(canvas)
 
         val currentTime = getCurrentSongTime()
 
@@ -364,66 +544,98 @@ class GameView(
                 val tailDiff = (note.timeMs + note.durationMs) - currentTime
 
                 if (headDiff <= noteTravelTimeMs && tailDiff >= -goodWindowMs) {
-                    val headProgress = 1f - (headDiff.toFloat() / noteTravelTimeMs.toFloat())
-                    var headY = headProgress * hitLineY
-                    if (note.isHolding && headY > hitLineY) headY = hitLineY
+                    val targetY = getTargetYForLane(note.lane)
+                    val headLinearProgress = 1f - (headDiff.toFloat() / noteTravelTimeMs.toFloat())
+                    val headVisualProgress = headLinearProgress.coerceAtLeast(0f).pow(1.35f)
+                    var headY = headVisualProgress * targetY
+                    if (note.isHolding && headY > targetY) headY = targetY
 
-                    val cx = boardLeft + (note.lane * laneWidth) + (laneWidth / 2f)
-                    val r = noteRadius * 0.94f
+                    val uCenter = (note.lane + 0.5f) / 4f
 
+                    // Pita Long Note yang menyempit mengikuti perspektif papan
                     if (note.durationMs > 0L) {
-                        val tailProgress = 1f - (tailDiff.toFloat() / noteTravelTimeMs.toFloat())
-                        val tailY = tailProgress * hitLineY
-                        val barHalfWidth = r * 0.45f
+                        val tailLinearProgress = 1f - (tailDiff.toFloat() / noteTravelTimeMs.toFloat())
+                        val tailVisualProgress = tailLinearProgress.coerceAtLeast(0f).pow(1.35f)
+                        val tailY = (tailVisualProgress * targetY).coerceAtMost(headY)
 
+                        val headCx = getHighwayX(uCenter, headY)
+                        val tailCx = getHighwayX(uCenter, tailY)
+                        val headScale = (getHalfWidthAtY(headY) / hitLineHalfWidth).coerceIn(0.16f, 1.25f)
+                        val tailScale = (getHalfWidthAtY(tailY) / hitLineHalfWidth).coerceIn(0.16f, 1.25f)
+
+                        val headHalfBar = baseNoteRadiusX * headScale * 0.42f
+                        val tailHalfBar = baseNoteRadiusX * tailScale * 0.42f
+
+                        holdRibbonPath.reset()
+                        holdRibbonPath.moveTo(headCx - headHalfBar, headY)
+                        holdRibbonPath.lineTo(tailCx - tailHalfBar, tailY)
+                        holdRibbonPath.lineTo(tailCx + tailHalfBar, tailY)
+                        holdRibbonPath.lineTo(headCx + headHalfBar, headY)
+                        holdRibbonPath.close()
+
+                        paint.style = Paint.Style.FILL
                         paint.color = laneColors[note.lane]
-                        paint.alpha = if (note.isHolding) 220 else 130
-                        canvas.drawRect(
-                            cx - barHalfWidth,
-                            tailY,
-                            cx + barHalfWidth,
-                            headY,
-                            paint
-                        )
+                        paint.alpha = if (note.isHolding) 220 else 135
+                        canvas.drawPath(holdRibbonPath, paint)
                         paint.alpha = 255
 
-                        canvas.drawCircle(cx, tailY, barHalfWidth, paint)
+                        // Ujung bulat ekor Long Note
+                        val tailRy = tailHalfBar * 0.62f
+                        canvas.drawOval(
+                            tailCx - tailHalfBar,
+                            tailY - tailRy,
+                            tailCx + tailHalfBar,
+                            tailY + tailRy,
+                            paint
+                        )
                     }
 
-                    paint.color = laneColors[note.lane]
-                    canvas.drawCircle(cx, headY, r, paint)
-
-                    paint.color = if (isStarPowerActive) Color.parseColor("#E0F7FA") else Color.WHITE
-                    canvas.drawCircle(cx, headY, r * 0.42f, paint)
+                    // Kepala not 3D
+                    drawPerspectiveNote(canvas, note.lane, headY)
                 }
             }
         } else {
-            for (i in 0 until 4) {
-                if (lanePressed[i] && recordPressStartTime[i] >= 0L) {
-                    val holdElapsed = currentTime - recordPressStartTime[i]
-                    val cx = boardLeft + (i * laneWidth) + (laneWidth / 2f)
-                    paint.color = laneColors[i]
+            // Visual pita tahan saat Mode Rekam
+            for (lane in 0 until 4) {
+                if (lanePressed[lane] && recordPressStartTime[lane] >= 0L) {
+                    val holdElapsed = currentTime - recordPressStartTime[lane]
+                    val targetY = getTargetYForLane(lane)
+                    val topY = (targetY - (holdElapsed * 0.5f)).coerceAtLeast(40f)
+                    val uCenter = (lane + 0.5f) / 4f
+
+                    val botCx = getHighwayX(uCenter, targetY)
+                    val topCx = getHighwayX(uCenter, topY)
+                    val botHalf = baseNoteRadiusX * 0.42f
+                    val topHalf = baseNoteRadiusX * (getHalfWidthAtY(topY) / hitLineHalfWidth).coerceIn(0.2f, 1f) * 0.42f
+
+                    holdRibbonPath.reset()
+                    holdRibbonPath.moveTo(botCx - botHalf, targetY)
+                    holdRibbonPath.lineTo(topCx - topHalf, topY)
+                    holdRibbonPath.lineTo(topCx + topHalf, topY)
+                    holdRibbonPath.lineTo(botCx + botHalf, targetY)
+                    holdRibbonPath.close()
+
+                    paint.style = Paint.Style.FILL
+                    paint.color = laneColors[lane]
                     paint.alpha = 180
-                    val barHeight = (holdElapsed * 0.5f).coerceAtMost(hitLineY)
-                    canvas.drawRect(cx - 22f, hitLineY - barHeight, cx + 22f, hitLineY, paint)
+                    canvas.drawPath(holdRibbonPath, paint)
                     paint.alpha = 255
                 }
             }
 
+            // Efek not naik ke atas saat Mode Rekam
             for (rec in recordedNotes) {
                 val elapsed = currentTime - (rec.timeMs + rec.durationMs)
                 if (elapsed in 0..500) {
-                    val noteY = hitLineY - (elapsed * 0.6f)
-                    val cx = boardLeft + (rec.lane * laneWidth) + (laneWidth / 2f)
-                    paint.color = laneColors[rec.lane]
-                    paint.alpha = (255 * (1f - elapsed / 500f)).toInt().coerceIn(0, 255)
-                    canvas.drawCircle(cx, noteY, noteRadius * 0.78f, paint)
-                    paint.alpha = 255
+                    val targetY = getTargetYForLane(rec.lane)
+                    val noteY = (targetY - (elapsed * 0.65f)).coerceAtLeast(20f)
+                    val alpha = (255 * (1f - elapsed / 500f)).toInt().coerceIn(0, 255)
+                    drawPerspectiveNote(canvas, rec.lane, noteY, alpha)
                 }
             }
         }
 
-        // HUD Sisi Kiri (Skor, Combo & Star Power 2x)
+        // HUD Sisi Kiri (Skor, Combo & Star Power 100 Note)
         paint.textAlign = Paint.Align.LEFT
         paint.color = Color.WHITE
         paint.textSize = 36f
@@ -452,7 +664,6 @@ class GameView(
                 canvas.drawText("${combo}x COMBO", 36f, 152f, paint)
             }
 
-            // Gambar Meteran & Tombol Star Power 2x di Sisi Kiri
             drawStarPowerWidget(canvas)
         }
 
@@ -481,30 +692,30 @@ class GameView(
             paint.textAlign = Paint.Align.CENTER
             paint.color = Color.parseColor("#FFD740")
             paint.textSize = 34f
-            canvas.drawText("BERSIAP...", width / 2f, height * 0.34f, paint)
+            canvas.drawText("BERSIAP...", centerX, height * 0.34f, paint)
 
             paint.color = Color.WHITE
             paint.textSize = 130f
-            canvas.drawText("$secondsLeft", width / 2f, height * 0.54f, paint)
+            canvas.drawText("$secondsLeft", centerX, height * 0.54f, paint)
         } else if (goFlashAlpha > 0) {
             paint.textAlign = Paint.Align.CENTER
             paint.color = Color.parseColor("#00E676")
             paint.alpha = goFlashAlpha
             paint.textSize = 96f
-            canvas.drawText("GO!", width / 2f, height * 0.48f, paint)
+            canvas.drawText("GO!", centerX, height * 0.48f, paint)
             paint.alpha = 255
             if (!isPaused) {
                 goFlashAlpha = (goFlashAlpha - 14).coerceAtLeast(0)
             }
         }
 
-        // Teks Judgement
+        // Teks Judgement di atas papan pukul
         if (judgementAlpha > 0 && !isRecordMode) {
             paint.textAlign = Paint.Align.CENTER
             paint.color = lastJudgementColor
             paint.alpha = judgementAlpha
-            paint.textSize = 50f
-            canvas.drawText(lastJudgement, width / 2f, hitLineY - (height * 0.24f), paint)
+            paint.textSize = 48f
+            canvas.drawText(lastJudgement, centerX, hitLineBaseY - (height * 0.16f), paint)
             paint.alpha = 255
             if (!isPaused) {
                 judgementAlpha = (judgementAlpha - 12).coerceAtLeast(0)
@@ -520,69 +731,56 @@ class GameView(
     }
 
     private fun drawStarPowerWidget(canvas: Canvas) {
-        val barLeft = 36f
-        val barRight = (boardLeft - 28f).coerceAtLeast(220f)
-        val barTop = height * 0.62f
+        val leftEdgeAtBottom = centerX - bottomHalfWidth
+        val barLeft = 32f
+        val barRight = (leftEdgeAtBottom - 24f).coerceIn(180f, 320f)
+        val barTop = height * 0.68f
         val barBottom = barTop + 26f
-        val isReady = starPowerCharge >= 0.50f
 
-        // Label Star Power
-        paint.textAlign = Paint.Align.LEFT
-        paint.textSize = 24f
-        paint.color = when {
-            isStarPowerActive -> Color.parseColor("#00E5FF")
-            isReady -> Color.parseColor("#FFD740")
-            else -> Color.LTGRAY
+        val progress = if (isStarPowerActive) {
+            (starPowerRemainingMs / starPowerDurationMs).coerceIn(0f, 1f)
+        } else {
+            (starPowerNotesHit.toFloat() / starPowerTargetNotes.toFloat()).coerceIn(0f, 1f)
         }
-        val pct = (starPowerCharge * 100).toInt()
-        canvas.drawText("STAR POWER ($pct%)", barLeft, barTop - 12f, paint)
 
-        // Background bar
+        paint.textAlign = Paint.Align.LEFT
+        paint.textSize = 22f
+        paint.color = if (isStarPowerActive) Color.parseColor("#00E5FF") else Color.parseColor("#FFD740")
+        val headerText = if (isStarPowerActive) {
+            val secLeft = ceil(starPowerRemainingMs / 1000f).toInt().coerceAtLeast(1)
+            "★ 2X AKTIF (${secLeft}d)"
+        } else {
+            "STAR ($starPowerNotesHit/$starPowerTargetNotes)"
+        }
+        canvas.drawText(headerText, barLeft, barTop - 12f, paint)
+
         paint.style = Paint.Style.FILL
         paint.color = Color.parseColor("#1E2433")
-        canvas.drawRoundRect(barLeft, barTop, barRight, barBottom, 12f, 12f, paint)
+        canvas.drawRoundRect(barLeft, barTop, barRight, barBottom, 13f, 13f, paint)
 
-        // Isi bar
-        val fillRight = barLeft + ((barRight - barLeft) * starPowerCharge.coerceIn(0f, 1f))
+        val fillRight = barLeft + ((barRight - barLeft) * progress)
         if (fillRight > barLeft) {
-            paint.color = if (isStarPowerActive || isReady) {
+            paint.color = if (isStarPowerActive) {
                 Color.parseColor("#00E5FF")
             } else {
                 Color.parseColor("#4FC3F7")
             }
-            canvas.drawRoundRect(barLeft, barTop, fillRight, barBottom, 12f, 12f, paint)
+            canvas.drawRoundRect(barLeft, barTop, fillRight, barBottom, 13f, 13f, paint)
         }
 
-        // Garis batas 50% siap aktif
-        val halfX = barLeft + ((barRight - barLeft) * 0.5f)
-        paint.color = Color.WHITE
-        paint.strokeWidth = 3f
-        canvas.drawLine(halfX, barTop, halfX, barBottom, paint)
-
-        // Tombol Aktivasi saat >= 50%
-        if (isReady && !isStarPowerActive) {
-            val btnTop = barBottom + 16f
-            val btnBottom = btnTop + 56f
-            starPowerBtnRect.set(barLeft, btnTop, barRight, btnBottom)
-
-            paint.style = Paint.Style.FILL
-            paint.color = Color.parseColor("#00E5FF")
-            canvas.drawRoundRect(starPowerBtnRect, 14f, 14f, paint)
-
-            paint.textAlign = Paint.Align.CENTER
-            paint.color = Color.parseColor("#0D0F14")
-            paint.textSize = 26f
-            canvas.drawText(
-                "★ AKTIFKAN 2X ★",
-                starPowerBtnRect.centerX(),
-                starPowerBtnRect.centerY() + 9f,
-                paint
-            )
-        }
+        paint.textSize = 18f
+        paint.color = Color.LTGRAY
+        val subText = if (isStarPowerActive) "Skor digandakan 2x!" else "Auto-aktif 100 note"
+        canvas.drawText(subText, barLeft, barBottom + 24f, paint)
     }
 
-    private fun getLaneFromX(x: Float): Int {
-        return ((x - boardLeft) / laneWidth).toInt().coerceIn(0, 3)
+    private fun getLaneFromTouch(x: Float, y: Float): Int {
+        // Gunakan lebar papan di area garis pukul (atau posisi y jika di bagian bawah) agar akurat di layar melengkung
+        val refY = y.coerceAtLeast(hitLineBaseY * 0.92f)
+        val halfW = getHalfWidthAtY(refY)
+        val left = centerX - halfW
+        val laneW = (halfW * 2f) / 4f
+        return ((x - left) / laneW).toInt().coerceIn(0, 3)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -595,27 +793,17 @@ class GameView(
             val x = event.getX(pointerIndex)
             val y = event.getY(pointerIndex)
 
-            // Cek tombol [ PAUSE ] di pojok kanan atas
             if (y < 110f && x > width - 260f) {
                 pauseGame()
                 return true
             }
 
-            // Cek tombol [ SIMPAN ] khusus Mode Rekam
             if (isRecordMode && y in 110f..185f && x > width - 260f) {
                 stopGame(completed = true)
                 return true
             }
 
-            // Cek tap di area kiri luar papan untuk mengaktifkan Star Power 2x dengan mudah
-            if (!isRecordMode && x < boardLeft - 12f && y > 160f) {
-                if (starPowerCharge >= 0.50f && !isStarPowerActive) {
-                    activateStarPower()
-                    return true
-                }
-            }
-
-            val lane = getLaneFromX(x)
+            val lane = getLaneFromTouch(x, y)
             handleLaneDown(lane)
         }
 
@@ -623,11 +811,7 @@ class GameView(
         if (action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_CANCEL) {
             for (i in 0 until event.pointerCount) {
                 if (action == MotionEvent.ACTION_POINTER_UP && i == pointerIndex) continue
-                val tx = event.getX(i)
-                val ty = event.getY(i)
-                // Abaikan jari yang sedang menekan area Star Power kiri agar tidak memicu jalur Hijau
-                if (!isRecordMode && tx < boardLeft - 12f && ty > 160f) continue
-                val lane = getLaneFromX(tx)
+                val lane = getLaneFromTouch(event.getX(i), event.getY(i))
                 newPressed[lane] = true
             }
         }
@@ -657,6 +841,7 @@ class GameView(
             val currentTime = getCurrentSongTime().coerceAtLeast(0L)
             if (recordPressStartTime[lane] < 0L) {
                 recordPressStartTime[lane] = currentTime
+                laneHitFlash[lane] = 200
                 triggerHaptic(18L)
             }
             return
@@ -672,7 +857,11 @@ class GameView(
             if (targetNote.durationMs > 0L) {
                 targetNote.isHolding = true
             }
+            laneHitFlash[lane] = 255
             triggerHaptic(18L)
+
+            val wasAlreadyActive = isStarPowerActive
+            registerNoteHitForStarPower()
 
             val multiplier = if (isStarPowerActive) 2 else 1
             val diff = abs(targetNote.timeMs - currentTime)
@@ -680,23 +869,21 @@ class GameView(
             if (diff <= perfectWindowMs) {
                 score += (100 + (combo * 5)) * multiplier
                 combo++
-                if (!isStarPowerActive) {
-                    starPowerCharge = (starPowerCharge + 0.08f).coerceAtMost(1f)
+                if (wasAlreadyActive || !isStarPowerActive) {
+                    showJudgement(
+                        if (isStarPowerActive) "PERFECT 2X!" else "PERFECT!",
+                        if (isStarPowerActive) Color.parseColor("#00E5FF") else Color.parseColor("#00E676")
+                    )
                 }
-                showJudgement(
-                    if (isStarPowerActive) "PERFECT 2X!" else "PERFECT!",
-                    if (isStarPowerActive) Color.parseColor("#00E5FF") else Color.parseColor("#00E676")
-                )
             } else {
                 score += (50 + (combo * 2)) * multiplier
                 combo++
-                if (!isStarPowerActive) {
-                    starPowerCharge = (starPowerCharge + 0.03f).coerceAtMost(1f)
+                if (wasAlreadyActive || !isStarPowerActive) {
+                    showJudgement(
+                        if (isStarPowerActive) "GOOD 2X" else "GOOD",
+                        Color.parseColor("#00B0FF")
+                    )
                 }
-                showJudgement(
-                    if (isStarPowerActive) "GOOD 2X" else "GOOD",
-                    Color.parseColor("#00B0FF")
-                )
             }
             if (combo > maxCombo) maxCombo = combo
         }

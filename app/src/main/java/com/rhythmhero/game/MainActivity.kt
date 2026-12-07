@@ -20,6 +20,7 @@ class MainActivity : AppCompatActivity() {
 
     private var pendingAction: String = "" // "AUTO" atau "RECORD"
     private var selectedDifficulty = Difficulty.NORMAL
+    private var selectedScanMode = ScanMode.RHYTHM
     private var audioOffsetMs: Long = 0L
     private var noteSpeedMultiplier: Float = 1.2f
     private var isInGame = false
@@ -106,7 +107,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val subtitle = TextView(this).apply {
-            text = "v1.2 • Landscape, Pause & 3s Ready"
+            text = "v1.3 • Dual Auto-Beat & Auto Star Power 2x"
             textSize = 13f
             setTextColor(Color.LTGRAY)
             gravity = Gravity.CENTER
@@ -125,8 +126,8 @@ class MainActivity : AppCompatActivity() {
             layoutParams = lp
         }
 
-        val btnAutoBeat = createButton("+ AUTO-BEAT (${selectedDifficulty.label.uppercase()})", "#00B0FF", "#0D0F14") {
-            showDifficultyDialog()
+        val btnAutoBeat = createButton("+ AUTO-BEAT (PILIH MODE)", "#00B0FF", "#0D0F14") {
+            showScanModeDialog()
         }.apply {
             val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             lp.setMargins(12, 0, 0, 0)
@@ -303,14 +304,28 @@ class MainActivity : AppCompatActivity() {
         return card
     }
 
+    private fun showScanModeDialog() {
+        val modes = arrayOf(
+            "Mode Ketukan (Drum & Bass)\nCocok untuk Pop, EDM, Hip-Hop & beat cepat",
+            "Mode Melodi (Gitar & Lead)\nMengikuti naik-turun nada gitar & melodi utama"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("Pilih Jenis Scan Auto-Beat")
+            .setItems(modes) { _, which ->
+                selectedScanMode = if (which == 1) ScanMode.MELODY else ScanMode.RHYTHM
+                showDifficultyDialog()
+            }
+            .show()
+    }
+
     private fun showDifficultyDialog() {
         val items = arrayOf(
             "Easy (Santai, cocok untuk pemula)",
-            "Normal (Seimbang sesuai ketukan utama)",
+            "Normal (Seimbang & responsif)",
             "Hard (Padat & cepat)"
         )
         AlertDialog.Builder(this)
-            .setTitle("Pilih Tingkat Kesulitan Auto-Beat")
+            .setTitle("Tingkat Kesulitan (${selectedScanMode.shortTag})")
             .setItems(items) { _, which ->
                 selectedDifficulty = when (which) {
                     0 -> Difficulty.EASY
@@ -374,21 +389,33 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startAutoBeatMode(uri: Uri, songTitle: String) {
+        val modeDesc = if (selectedScanMode == ScanMode.MELODY) {
+            "Melacak frekuensi nada gitar & melodi..."
+        } else {
+            "Mendeteksi ketukan bass, snare & BPM..."
+        }
+
         val loadingDialog = AlertDialog.Builder(this)
-            .setTitle("Menganalisis Lagu (${selectedDifficulty.label})...")
-            .setMessage("Mendeteksi ketukan & long notes...")
+            .setTitle("Scan ${selectedScanMode.shortTag} (${selectedDifficulty.label})...")
+            .setMessage(modeDesc)
             .setCancelable(false)
             .show()
 
         thread {
-            val generatedNotes = BeatAnalyzer.generateAutoBeats(this, uri, selectedDifficulty)
+            val generatedNotes = BeatAnalyzer.generateAutoBeats(
+                this,
+                uri,
+                selectedDifficulty,
+                selectedScanMode
+            )
             runOnUiThread {
                 loadingDialog.dismiss()
                 if (generatedNotes.isEmpty()) {
-                    Toast.makeText(this, "Gagal membaca beat lagu ini.", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, "Gagal membaca nada/beat lagu ini.", Toast.LENGTH_LONG).show()
                 } else {
-                    BeatAnalyzer.saveSongWithBeatmap(this, "$songTitle [${selectedDifficulty.label}]", uri, generatedNotes)
-                    launchGameView(uri, songTitle, isRecordMode = false, notes = generatedNotes)
+                    val savedTitle = "$songTitle [${selectedScanMode.shortTag} - ${selectedDifficulty.label}]"
+                    BeatAnalyzer.saveSongWithBeatmap(this, savedTitle, uri, generatedNotes)
+                    launchGameView(uri, savedTitle, isRecordMode = false, notes = generatedNotes)
                 }
             }
         }
