@@ -12,6 +12,7 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.math.abs
+import kotlin.math.min
 
 class GameView(
     context: Context,
@@ -20,11 +21,13 @@ class GameView(
     private val initialNotes: MutableList<NoteData>,
     private val audioOffsetMs: Long,
     private val noteSpeedMultiplier: Float,
+    private val onPauseRequested: () -> Unit,
     private val onGameFinished: (score: Int, maxCombo: Int, recordedNotes: List<NoteData>?) -> Unit
 ) : SurfaceView(context), SurfaceHolder.Callback, Runnable {
 
     private var gameThread: Thread? = null
     @Volatile private var isRunning = false
+    @Volatile private var isPaused = false
     private var mediaPlayer: MediaPlayer? = null
     private val vibrator = context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
 
@@ -53,7 +56,10 @@ class GameView(
 
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private var hitLineY = 0f
+    private var boardLeft = 0f
+    private var boardRight = 0f
     private var laneWidth = 0f
+    private var noteRadius = 40f
 
     init {
         holder.addCallback(this)
@@ -61,9 +67,24 @@ class GameView(
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
-        laneWidth = width / 4f
-        hitLineY = height * 0.84f
-        startAudioAndLoop()
+        calculateLayoutDimensions(width, height)
+        if (mediaPlayer == null) {
+            startAudioAndLoop()
+        } else if (!isRunning) {
+            isRunning = true
+            gameThread = Thread(this)
+            gameThread?.start()
+        }
+    }
+
+    private fun calculateLayoutDimensions(w: Int, h: Int) {
+        // Jalur dibuat rapat & proporsional di tengah layar landscape
+        val boardWidth = (w * 0.48f).coerceIn(h * 0.65f, w * 0.64f)
+        boardLeft = (w - boardWidth) / 2f
+        boardRight = boardLeft + boardWidth
+        laneWidth = boardWidth / 4f
+        hitLineY = h * 0.82f
+        noteRadius = min(laneWidth * 0.33f, h * 0.085f)
     }
 
     private fun startAudioAndLoop() {
@@ -81,8 +102,45 @@ class GameView(
         }
 
         isRunning = true
+        isPaused = false
         gameThread = Thread(this)
         gameThread?.start()
+    }
+
+    fun pauseGame() {
+        if (!isRunning || isPaused) return
+        val currentTime = getCurrentSongTime()
+        isPaused = true
+
+        try {
+            if (mediaPlayer?.isPlaying == true) {
+                mediaPlayer?.pause()
+            }
+        } catch (_: Exception) {}
+
+        // Selesaikan not tahan yang sedang direkam agar tidak nyangkut saat pause
+        if (isRecordMode) {
+            for (lane in 0 until 4) {
+                if (recordPressStartTime[lane] >= 0L) {
+                    val startTime = recordPressStartTime[lane]
+                    val holdDuration = (currentTime - startTime).coerceAtLeast(0L)
+                    val finalDuration = if (holdDuration >= 220L) holdDuration else 0L
+                    recordedNotes.add(NoteData(startTime, lane, finalDuration))
+                    recordPressStartTime[lane] = -1L
+                }
+            }
+        }
+
+        lanePressed.fill(false)
+        post { onPauseRequested() }
+    }
+
+    fun resumeGame() {
+        if (!isRunning || !isPaused) return
+        isPaused = false
+        try {
+            mediaPlayer?.start()
+        } catch (_: Exception) {}
     }
 
     override fun run() {
@@ -92,7 +150,9 @@ class GameView(
             try {
                 canvas = holder.lockCanvas()
                 if (canvas != null) {
-                    update()
+                    if (!isPaused) {
+                        update()
+                    }
                     drawGame(canvas)
                 }
             } catch (e: Exception) {
@@ -161,36 +221,50 @@ class GameView(
     }
 
     private fun drawGame(canvas: Canvas) {
+        // Background luar
         canvas.drawColor(Color.parseColor("#0D0F14"))
 
+        // Area papan jalur di tengah layar
+        paint.style = Paint.Style.FILL
+        paint.color = Color.parseColor("#131720")
+        canvas.drawRect(boardLeft, 0f, boardRight, height.toFloat(), paint)
+
+        // Garis tepi kiri papan
+        paint.color = Color.parseColor("#2E3546")
+        paint.strokeWidth = 4f
+        canvas.drawLine(boardLeft, 0f, boardLeft, height.toFloat(), paint)
+
+        // Gambar 4 jalur di dalam papan tengah
         for (i in 0 until 4) {
-            val left = i * laneWidth
+            val left = boardLeft + (i * laneWidth)
             val right = left + laneWidth
 
             if (lanePressed[i]) {
                 paint.color = laneColors[i]
-                paint.alpha = 50
+                paint.alpha = 55
                 canvas.drawRect(left, 0f, right, height.toFloat(), paint)
                 paint.alpha = 255
             }
 
-            paint.color = Color.parseColor("#222632")
-            paint.strokeWidth = 3f
+            // Garis pemisah antar jalur
+            paint.color = if (i == 3) Color.parseColor("#2E3546") else Color.parseColor("#222632")
+            paint.strokeWidth = if (i == 3) 4f else 3f
             canvas.drawLine(right, 0f, right, height.toFloat(), paint)
 
-            val cx = left + laneWidth / 2f
-            val radius = laneWidth * 0.36f
+            // Tombol target di garis hitLineY
+            val cx = left + (laneWidth / 2f)
             paint.style = if (lanePressed[i]) Paint.Style.FILL else Paint.Style.STROKE
-            paint.strokeWidth = 8f
+            paint.strokeWidth = 7f
             paint.color = laneColors[i]
-            canvas.drawCircle(cx, hitLineY, radius, paint)
+            canvas.drawCircle(cx, hitLineY, noteRadius, paint)
             paint.style = Paint.Style.FILL
         }
 
+        // Garis horizontal zona pukul (sepanjang lebar papan tengah)
         paint.color = Color.WHITE
-        paint.alpha = 80
+        paint.alpha = 90
         paint.strokeWidth = 4f
-        canvas.drawLine(0f, hitLineY, width.toFloat(), hitLineY, paint)
+        canvas.drawLine(boardLeft, hitLineY, boardRight, hitLineY, paint)
         paint.alpha = 255
 
         val currentTime = getCurrentSongTime()
@@ -208,13 +282,13 @@ class GameView(
                     var headY = headProgress * hitLineY
                     if (note.isHolding && headY > hitLineY) headY = hitLineY
 
-                    val cx = (note.lane * laneWidth) + (laneWidth / 2f)
-                    val radius = laneWidth * 0.34f
+                    val cx = boardLeft + (note.lane * laneWidth) + (laneWidth / 2f)
+                    val r = noteRadius * 0.94f
 
                     if (note.durationMs > 0L) {
                         val tailProgress = 1f - (tailDiff.toFloat() / noteTravelTimeMs.toFloat())
                         val tailY = tailProgress * hitLineY
-                        val barHalfWidth = radius * 0.45f
+                        val barHalfWidth = r * 0.45f
 
                         paint.color = laneColors[note.lane]
                         paint.alpha = if (note.isHolding) 220 else 130
@@ -231,21 +305,21 @@ class GameView(
                     }
 
                     paint.color = laneColors[note.lane]
-                    canvas.drawCircle(cx, headY, radius, paint)
+                    canvas.drawCircle(cx, headY, r, paint)
 
                     paint.color = Color.WHITE
-                    canvas.drawCircle(cx, headY, radius * 0.42f, paint)
+                    canvas.drawCircle(cx, headY, r * 0.42f, paint)
                 }
             }
         } else {
             for (i in 0 until 4) {
                 if (lanePressed[i] && recordPressStartTime[i] >= 0L) {
                     val holdElapsed = currentTime - recordPressStartTime[i]
-                    val cx = (i * laneWidth) + (laneWidth / 2f)
+                    val cx = boardLeft + (i * laneWidth) + (laneWidth / 2f)
                     paint.color = laneColors[i]
                     paint.alpha = 180
                     val barHeight = (holdElapsed * 0.5f).coerceAtMost(hitLineY)
-                    canvas.drawRect(cx - 24f, hitLineY - barHeight, cx + 24f, hitLineY, paint)
+                    canvas.drawRect(cx - 22f, hitLineY - barHeight, cx + 22f, hitLineY, paint)
                     paint.alpha = 255
                 }
             }
@@ -254,52 +328,81 @@ class GameView(
                 val elapsed = currentTime - (rec.timeMs + rec.durationMs)
                 if (elapsed in 0..500) {
                     val noteY = hitLineY - (elapsed * 0.6f)
-                    val cx = (rec.lane * laneWidth) + (laneWidth / 2f)
+                    val cx = boardLeft + (rec.lane * laneWidth) + (laneWidth / 2f)
                     paint.color = laneColors[rec.lane]
                     paint.alpha = (255 * (1f - elapsed / 500f)).toInt().coerceIn(0, 255)
-                    canvas.drawCircle(cx, noteY, laneWidth * 0.28f, paint)
+                    canvas.drawCircle(cx, noteY, noteRadius * 0.78f, paint)
                     paint.alpha = 255
                 }
             }
         }
 
+        // HUD Sisi Kiri (Skor & Combo / Info Rekam)
         paint.textAlign = Paint.Align.LEFT
         paint.color = Color.WHITE
-        paint.textSize = 46f
+        paint.textSize = 40f
         paint.typeface = Typeface.DEFAULT_BOLD
 
         if (isRecordMode) {
             paint.color = Color.parseColor("#FF5252")
-            canvas.drawText("● REC (${recordedNotes.size} Not)", 40f, 88f, paint)
+            canvas.drawText("● REC (${recordedNotes.size})", 36f, 76f, paint)
             paint.color = Color.LTGRAY
-            paint.textSize = 32f
-            canvas.drawText("Tap = Not Biasa | Tahan = Long Note", 40f, 136f, paint)
+            paint.textSize = 26f
+            canvas.drawText("Tap = Biasa", 36f, 118f, paint)
+            canvas.drawText("Tahan = Long", 36f, 152f, paint)
         } else {
-            canvas.drawText("SCORE: $score", 40f, 88f, paint)
+            canvas.drawText("SCORE", 36f, 68f, paint)
+            paint.color = Color.parseColor("#00E676")
+            paint.textSize = 46f
+            canvas.drawText("$score", 36f, 120f, paint)
+
             if (combo > 1) {
                 paint.color = Color.parseColor("#FFD740")
-                paint.textSize = 38f
-                canvas.drawText("${combo}x COMBO", 40f, 140f, paint)
+                paint.textSize = 36f
+                canvas.drawText("${combo}x COMBO", 36f, 174f, paint)
             }
         }
 
+        // HUD Sisi Kanan (Tombol PAUSE & SELESAI khusus mode rekam)
         paint.textAlign = Paint.Align.RIGHT
-        paint.color = Color.parseColor("#FF8A80")
+        paint.color = Color.parseColor("#FFD740")
         paint.textSize = 36f
-        canvas.drawText("[ SELESAI ]", width - 40f, 88f, paint)
+        canvas.drawText("[ PAUSE ]", width - 36f, 76f, paint)
 
+        if (isRecordMode) {
+            paint.color = Color.parseColor("#00E676")
+            paint.textSize = 34f
+            canvas.drawText("[ SIMPAN ]", width - 36f, 145f, paint)
+        }
+
+        // Teks Judgement di tengah papan
         if (judgementAlpha > 0 && !isRecordMode) {
             paint.textAlign = Paint.Align.CENTER
             paint.color = lastJudgementColor
             paint.alpha = judgementAlpha
-            paint.textSize = 60f
-            canvas.drawText(lastJudgement, width / 2f, hitLineY - 170f, paint)
+            paint.textSize = 54f
+            canvas.drawText(lastJudgement, width / 2f, hitLineY - (height * 0.24f), paint)
             paint.alpha = 255
-            judgementAlpha = (judgementAlpha - 12).coerceAtLeast(0)
+            if (!isPaused) {
+                judgementAlpha = (judgementAlpha - 12).coerceAtLeast(0)
+            }
+        }
+
+        // Overlay gelap tipis saat game di-pause
+        if (isPaused) {
+            paint.style = Paint.Style.FILL
+            paint.color = Color.argb(145, 0, 0, 0)
+            canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), paint)
         }
     }
 
+    private fun getLaneFromX(x: Float): Int {
+        return ((x - boardLeft) / laneWidth).toInt().coerceIn(0, 3)
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (isPaused) return true
+
         val action = event.actionMasked
         val pointerIndex = event.actionIndex
 
@@ -307,12 +410,19 @@ class GameView(
             val x = event.getX(pointerIndex)
             val y = event.getY(pointerIndex)
 
-            if (y < 150f && x > width - 260f) {
+            // Cek tombol [ PAUSE ] di pojok kanan atas
+            if (y < 110f && x > width - 260f) {
+                pauseGame()
+                return true
+            }
+
+            // Cek tombol [ SIMPAN ] di bawah tombol pause (khusus Mode Rekam)
+            if (isRecordMode && y in 110f..185f && x > width - 260f) {
                 stopGame(completed = true)
                 return true
             }
 
-            val lane = (x / laneWidth).toInt().coerceIn(0, 3)
+            val lane = getLaneFromX(x)
             handleLaneDown(lane)
         }
 
@@ -320,7 +430,7 @@ class GameView(
         if (action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_CANCEL) {
             for (i in 0 until event.pointerCount) {
                 if (action == MotionEvent.ACTION_POINTER_UP && i == pointerIndex) continue
-                val lane = (event.getX(i) / laneWidth).toInt().coerceIn(0, 3)
+                val lane = getLaneFromX(event.getX(i))
                 newPressed[lane] = true
             }
         }
@@ -390,6 +500,7 @@ class GameView(
         if (!isRunning) return
         val currentTime = getCurrentSongTime()
         isRunning = false
+        isPaused = false
 
         if (isRecordMode) {
             for (lane in 0 until 4) {
@@ -420,7 +531,9 @@ class GameView(
         }
     }
 
-    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        calculateLayoutDimensions(width, height)
+    }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         stopGame(completed = false)

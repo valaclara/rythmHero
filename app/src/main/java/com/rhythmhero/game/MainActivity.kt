@@ -23,6 +23,7 @@ class MainActivity : AppCompatActivity() {
     private var audioOffsetMs: Long = 0L
     private var noteSpeedMultiplier: Float = 1.2f
     private var isInGame = false
+    private var activeGameView: GameView? = null
 
     private val audioPickerLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -53,6 +54,13 @@ class MainActivity : AppCompatActivity() {
         showMainMenu()
     }
 
+    override fun onPause() {
+        super.onPause()
+        if (isInGame) {
+            activeGameView?.pauseGame()
+        }
+    }
+
     private fun getFileNameFromUri(uri: Uri): String {
         var name: String? = null
         if (uri.scheme == "content") {
@@ -69,51 +77,76 @@ class MainActivity : AppCompatActivity() {
 
     private fun showMainMenu() {
         isInGame = false
+        activeGameView = null
+
         val scroll = ScrollView(this).apply {
             setBackgroundColor(Color.parseColor("#0D0F14"))
         }
 
+        val outerContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(64, 40, 64, 48)
+        }
+
+        // Batasi lebar konten menu di landscape agar rapi & nyaman dibaca
+        val screenWidth = resources.displayMetrics.widthPixels
+        val contentWidth = (screenWidth * 0.72f).toInt().coerceAtLeast(600)
+
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(48, 64, 48, 64)
+            layoutParams = LinearLayout.LayoutParams(contentWidth, LinearLayout.LayoutParams.WRAP_CONTENT)
         }
 
         val title = TextView(this).apply {
             text = "RHYTHM HERO"
-            textSize = 32f
+            textSize = 30f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#00E676"))
             gravity = Gravity.CENTER
         }
 
         val subtitle = TextView(this).apply {
-            text = "v1.1 • Long Notes & Song Library"
-            textSize = 14f
+            text = "v1.2 • Landscape Mode & Pause System"
+            textSize = 13f
             setTextColor(Color.LTGRAY)
             gravity = Gravity.CENTER
-            setPadding(0, 6, 0, 36)
+            setPadding(0, 4, 0, 28)
         }
 
-        // Tombol Aksi Utama
-        val btnRecordBeat = createButton("+ REKAM BEAT BARU (PILIH MP3)", "#FF1744", "#FFFFFF") {
+        // Tombol Aksi Utama (Sejajar horizontal di landscape)
+        val actionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+
+        val btnRecordBeat = createButton("+ REKAM BEAT BARU", "#FF1744", "#FFFFFF") {
             pickAudioAndRun("RECORD")
+        }.apply {
+            val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            lp.setMargins(0, 0, 12, 0)
+            layoutParams = lp
         }
 
-        val btnAutoBeat = createButton("+ AUTO-BEAT GENERATOR (${selectedDifficulty.label.uppercase()})", "#00B0FF", "#0D0F14") {
+        val btnAutoBeat = createButton("+ AUTO-BEAT (${selectedDifficulty.label.uppercase()})", "#00B0FF", "#0D0F14") {
             showDifficultyDialog()
+        }.apply {
+            val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            lp.setMargins(12, 0, 0, 0)
+            layoutParams = lp
         }
+
+        actionRow.addView(btnRecordBeat)
+        actionRow.addView(btnAutoBeat)
 
         root.addView(title)
         root.addView(subtitle)
-        root.addView(btnRecordBeat)
-        root.addView(createSpacer(16))
-        root.addView(btnAutoBeat)
+        root.addView(actionRow)
 
         // Bagian Pengaturan Gameplay (Speed & Offset)
         val settingsBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#161A24"))
-            setPadding(32, 28, 32, 28)
+            setPadding(28, 22, 28, 22)
         }
 
         val tvSpeed = TextView(this).apply {
@@ -141,7 +174,7 @@ class MainActivity : AppCompatActivity() {
             text = "Audio Offset: ${audioOffsetMs} ms"
             textSize = 14f
             setTextColor(Color.WHITE)
-            setPadding(0, 20, 0, 0)
+            setPadding(0, 16, 0, 0)
         }
 
         val seekOffset = SeekBar(this).apply {
@@ -164,7 +197,7 @@ class MainActivity : AppCompatActivity() {
         settingsBox.addView(tvOffset)
         settingsBox.addView(seekOffset)
 
-        root.addView(createSpacer(28))
+        root.addView(createSpacer(22))
         root.addView(settingsBox)
 
         // Daftar Lagu & Beatmap Tersimpan
@@ -173,28 +206,30 @@ class MainActivity : AppCompatActivity() {
             textSize = 15f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#FFD740"))
-            setPadding(0, 40, 0, 16)
+            setPadding(0, 32, 0, 12)
         }
         root.addView(libraryHeader)
 
         val savedSongs = BeatAnalyzer.getSavedSongs(this)
         if (savedSongs.isEmpty()) {
             val emptyLabel = TextView(this).apply {
-                text = "Belum ada lagu tersimpan.\nRekam beat atau buat Auto-Beat untuk menyimpannya di sini otomatis."
+                text = "Belum ada lagu tersimpan.
+Rekam beat atau buat Auto-Beat untuk menyimpannya di sini otomatis."
                 textSize = 13f
                 setTextColor(Color.GRAY)
-                setPadding(24, 32, 24, 32)
+                setPadding(24, 28, 24, 28)
                 setBackgroundColor(Color.parseColor("#161A24"))
             }
             root.addView(emptyLabel)
         } else {
             for (song in savedSongs) {
                 root.addView(createSongCard(song))
-                root.addView(createSpacer(14))
+                root.addView(createSpacer(12))
             }
         }
 
-        scroll.addView(root)
+        outerContainer.addView(root)
+        scroll.addView(outerContainer)
         setContentView(scroll)
     }
 
@@ -202,7 +237,7 @@ class MainActivity : AppCompatActivity() {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#181D28"))
-            setPadding(28, 24, 28, 24)
+            setPadding(24, 20, 24, 20)
         }
 
         val tvTitle = TextView(this).apply {
@@ -216,7 +251,7 @@ class MainActivity : AppCompatActivity() {
             text = "${song.noteCount} Not tersimpan • Tap MAIN untuk langsung mulai"
             textSize = 12f
             setTextColor(Color.parseColor("#00E676"))
-            setPadding(0, 4, 0, 16)
+            setPadding(0, 4, 0, 14)
         }
 
         val rowButtons = LinearLayout(this).apply {
@@ -320,7 +355,7 @@ class MainActivity : AppCompatActivity() {
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor(textHex))
             setBackgroundColor(Color.parseColor(bgHex))
-            setPadding(24, 34, 24, 34)
+            setPadding(24, 28, 24, 28)
             setOnClickListener { onClick() }
         }
     }
@@ -357,7 +392,6 @@ class MainActivity : AppCompatActivity() {
                 if (generatedNotes.isEmpty()) {
                     Toast.makeText(this, "Gagal membaca beat lagu ini.", Toast.LENGTH_LONG).show()
                 } else {
-                    // Otomatis simpan ke daftar lagu juga!
                     BeatAnalyzer.saveSongWithBeatmap(this, "$songTitle [${selectedDifficulty.label}]", uri, generatedNotes)
                     launchGameView(uri, songTitle, isRecordMode = false, notes = generatedNotes)
                 }
@@ -370,6 +404,41 @@ class MainActivity : AppCompatActivity() {
         launchGameView(uri, songTitle, isRecordMode = true, notes = mutableListOf())
     }
 
+    private fun showPauseDialog(
+        gameView: GameView,
+        uri: Uri,
+        songTitle: String,
+        isRecordMode: Boolean,
+        notes: MutableList<NoteData>
+    ) {
+        AlertDialog.Builder(this)
+            .setTitle("GAME PAUSED")
+            .setMessage(songTitle)
+            .setPositiveButton("RESUME") { _, _ ->
+                gameView.resumeGame()
+            }
+            .setNeutralButton("RESTART") { _, _ ->
+                gameView.stopGame(completed = false)
+                if (isRecordMode) {
+                    launchGameView(uri, songTitle, isRecordMode = true, notes = mutableListOf())
+                } else {
+                    notes.forEach {
+                        it.hit = false
+                        it.missed = false
+                        it.isHolding = false
+                        it.holdCompleted = false
+                    }
+                    launchGameView(uri, songTitle, isRecordMode = false, notes = notes)
+                }
+            }
+            .setNegativeButton("QUIT") { _, _ ->
+                gameView.stopGame(completed = false)
+                showMainMenu()
+            }
+            .setCancelable(false)
+            .show()
+    }
+
     private fun launchGameView(
         uri: Uri,
         songTitle: String,
@@ -377,51 +446,62 @@ class MainActivity : AppCompatActivity() {
         notes: MutableList<NoteData>
     ) {
         isInGame = true
-        val gameView = GameView(
+        lateinit var gameView: GameView
+        gameView = GameView(
             context = this,
             audioUri = uri,
             isRecordMode = isRecordMode,
             initialNotes = notes,
             audioOffsetMs = audioOffsetMs,
-            noteSpeedMultiplier = noteSpeedMultiplier
-        ) { score, maxCombo, recordedNotes ->
-            if (isRecordMode && recordedNotes != null) {
-                BeatAnalyzer.saveSongWithBeatmap(this, songTitle, uri, recordedNotes)
+            noteSpeedMultiplier = noteSpeedMultiplier,
+            onPauseRequested = {
+                showPauseDialog(gameView, uri, songTitle, isRecordMode, notes)
+            },
+            onGameFinished = { score, maxCombo, recordedNotes ->
+                isInGame = false
+                activeGameView = null
+                if (isRecordMode && recordedNotes != null) {
+                    BeatAnalyzer.saveSongWithBeatmap(this, songTitle, uri, recordedNotes)
 
-                AlertDialog.Builder(this)
-                    .setTitle("Tersimpan Otomatis!")
-                    .setMessage("Lagu '$songTitle' (${recordedNotes.size} not) sudah masuk ke Daftar Lagu di Menu Utama.")
-                    .setPositiveButton("Mainkan Sekarang") { _, _ ->
-                        launchGameView(uri, songTitle, isRecordMode = false, notes = recordedNotes.toMutableList())
-                    }
-                    .setNegativeButton("Ke Menu Utama") { _, _ -> showMainMenu() }
-                    .setCancelable(false)
-                    .show()
-            } else {
-                AlertDialog.Builder(this)
-                    .setTitle("Lagu Selesai!")
-                    .setMessage("$songTitle\n\nSkor Akhir: $score\nMax Combo: ${maxCombo}x")
-                    .setPositiveButton("Main Lagi") { _, _ ->
-                        notes.forEach {
-                            it.hit = false
-                            it.missed = false
-                            it.isHolding = false
-                            it.holdCompleted = false
+                    AlertDialog.Builder(this)
+                        .setTitle("Tersimpan Otomatis!")
+                        .setMessage("Lagu '$songTitle' (${recordedNotes.size} not) sudah masuk ke Daftar Lagu di Menu Utama.")
+                        .setPositiveButton("Mainkan Sekarang") { _, _ ->
+                            launchGameView(uri, songTitle, isRecordMode = false, notes = recordedNotes.toMutableList())
                         }
-                        launchGameView(uri, songTitle, isRecordMode = false, notes = notes)
-                    }
-                    .setNegativeButton("Menu Utama") { _, _ -> showMainMenu() }
-                    .setCancelable(false)
-                    .show()
+                        .setNegativeButton("Ke Menu Utama") { _, _ -> showMainMenu() }
+                        .setCancelable(false)
+                        .show()
+                } else {
+                    AlertDialog.Builder(this)
+                        .setTitle("Lagu Selesai!")
+                        .setMessage("$songTitle
+
+Skor Akhir: $score
+Max Combo: ${maxCombo}x")
+                        .setPositiveButton("Main Lagi") { _, _ ->
+                            notes.forEach {
+                                it.hit = false
+                                it.missed = false
+                                it.isHolding = false
+                                it.holdCompleted = false
+                            }
+                            launchGameView(uri, songTitle, isRecordMode = false, notes = notes)
+                        }
+                        .setNegativeButton("Menu Utama") { _, _ -> showMainMenu() }
+                        .setCancelable(false)
+                        .show()
+                }
             }
-        }
+        )
+        activeGameView = gameView
         setContentView(gameView)
     }
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (isInGame) {
-            showMainMenu()
+            activeGameView?.pauseGame()
         } else {
             super.onBackPressed()
         }
