@@ -7,17 +7,32 @@ import android.media.MediaFormat
 import android.net.Uri
 import org.json.JSONArray
 import org.json.JSONObject
-import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import kotlin.math.abs
 import kotlin.math.sqrt
 import kotlin.random.Random
+
+enum class Difficulty(val label: String, val multiplier: Double, val minGapMs: Long) {
+    EASY("Easy", 1.75, 420L),
+    NORMAL("Normal", 1.45, 250L),
+    HARD("Hard", 1.25, 160L)
+}
 
 data class NoteData(
     val timeMs: Long,
     val lane: Int, // 0, 1, 2, 3
+    val durationMs: Long = 0L, // > 0 jika Long Note
     var hit: Boolean = false,
-    var missed: Boolean = false
+    var missed: Boolean = false,
+    var isHolding: Boolean = false,
+    var holdCompleted: Boolean = false
+)
+
+data class SavedSong(
+    val id: String,
+    val title: String,
+    val uriString: String,
+    val noteCount: Int,
+    val createdAt: Long
 )
 
 object BeatAnalyzer {
@@ -28,6 +43,7 @@ object BeatAnalyzer {
             val obj = JSONObject()
             obj.put("t", n.timeMs)
             obj.put("l", n.lane)
+            obj.put("d", n.durationMs)
             array.put(obj)
         }
         return array.toString()
@@ -38,13 +54,105 @@ object BeatAnalyzer {
         val array = JSONArray(jsonStr)
         for (i in 0 until array.length()) {
             val obj = array.getJSONObject(i)
-            list.add(NoteData(obj.getLong("t"), obj.getInt("l")))
+            list.add(
+                NoteData(
+                    timeMs = obj.getLong("t"),
+                    lane = obj.getInt("l"),
+                    durationMs = obj.optLong("d", 0L)
+                )
+            )
         }
         return list.sortedBy { it.timeMs }.toMutableList()
     }
 
-    // Membaca audio PCM dan mendeteksi lonjakan energi (hentakan beat/bass)
-    fun generateAutoBeats(context: Context, audioUri: Uri): MutableList<NoteData> {
+    // Simpan lagu beserta beatmap-nya ke penyimpanan lokal aplikasi
+    fun saveSongWithBeatmap(
+        context: Context,
+        title: String,
+        uri: Uri,
+        notes: List<NoteData>
+    ) {
+        val songId = uri.toString().hashCode().toString()
+        val prefs = context.getSharedPreferences("rhythm_library", Context.MODE_PRIVATE)
+
+        // Simpan JSON beatmap
+        prefs.edit().putString("notes_$songId", notesToJson(notes)).apply()
+
+        // Update daftar metadata lagu
+        val listJson = prefs.getString("song_list", "[]") ?: "[]"
+        val array = JSONArray(listJson)
+        val newArray = JSONArray()
+
+        // Hapus entri lama jika ID sama agar tidak duplikat
+        for (i in 0 until array.length()) {
+            val item = array.getJSONObject(i)
+            if (item.getString("id") != songId) {
+                newArray.put(item)
+            }
+        }
+
+        val newEntry = JSONObject().apply {
+            put("id", songId)
+            put("title", title)
+            put("uri", uri.toString())
+            put("count", notes.size)
+            put("created", System.currentTimeMillis())
+        }
+        newArray.put(newEntry)
+
+        prefs.edit().putString("song_list", newArray.toString()).apply()
+    }
+
+    fun getSavedSongs(context: Context): List<SavedSong> {
+        val prefs = context.getSharedPreferences("rhythm_library", Context.MODE_PRIVATE)
+        val listJson = prefs.getString("song_list", "[]") ?: "[]"
+        val array = JSONArray(listJson)
+        val result = mutableListOf<SavedSong>()
+
+        for (i in 0 until array.length()) {
+            val obj = array.getJSONObject(i)
+            result.add(
+                SavedSong(
+                    id = obj.getString("id"),
+                    title = obj.getString("title"),
+                    uriString = obj.getString("uri"),
+                    noteCount = obj.getInt("count"),
+                    createdAt = obj.optLong("created", 0L)
+                )
+            )
+        }
+        return result.sortedByDescending { it.createdAt }
+    }
+
+    fun getBeatmapJsonById(context: Context, songId: String): String? {
+        val prefs = context.getSharedPreferences("rhythm_library", Context.MODE_PRIVATE)
+        return prefs.getString("notes_$songId", null)
+    }
+
+    fun deleteSavedSong(context: Context, songId: String) {
+        val prefs = context.getSharedPreferences("rhythm_library", Context.MODE_PRIVATE)
+        val listJson = prefs.getString("song_list", "[]") ?: "[]"
+        val array = JSONArray(listJson)
+        val newArray = JSONArray()
+
+        for (i in 0 until array.length()) {
+            val item = array.getJSONObject(i)
+            if (item.getString("id") != songId) {
+                newArray.put(item)
+            }
+        }
+        prefs.edit()
+            .remove("notes_$songId")
+            .putString("song_list", newArray.toString())
+            .apply()
+    }
+
+    // Auto-Beat Generator dengan dukungan tingkat kesulitan & deteksi sustain (Long Notes)
+    fun generateAutoBeats(
+        context: Context,
+        audioUri: Uri,
+        difficulty: Difficulty
+    ): MutableList<NoteData> {
         val notes = mutableListOf<NoteData>()
         val extractor = MediaExtractor()
         try {
@@ -75,11 +183,11 @@ object BeatAnalyzer {
 
             val bufferInfo = MediaCodec.BufferInfo()
             var isEOS = false
-            val windowEnergies = mutableListOf<Pair<Long, Double>>() // (timeMs, energy)
+            val windowEnergies = mutableListOf<Pair<Long, Double>>()
 
             var currentWindowSum = 0.0
             var currentWindowSamples = 0
-            val samplesPerWindow = (sampleRate * channelCount * 0.04).toInt() // 40ms window
+            val samplesPerWindow = (sampleRate * channelCount * 0.04).toInt()
             var totalSamplesProcessed = 0L
 
             while (!isEOS) {
@@ -126,14 +234,13 @@ object BeatAnalyzer {
             codec.release()
             extractor.release()
 
-            // Deteksi puncak (peak) energi lokal dibanding rata-rata 1 detik sekitarnya
-            var lastNoteTime = -1000L
+            var lastNoteEndTime = -1000L
             var lastLane = -1
-            val historySize = 25 // ~1 detik (25 * 40ms)
+            val historySize = 25
 
             for (i in historySize until windowEnergies.size) {
                 val (timeMs, energy) = windowEnergies[i]
-                if (timeMs < 1500L) continue // Lewati 1.5 detik pertama biar siap-siap
+                if (timeMs < 1500L) continue
 
                 var localSum = 0.0
                 for (j in (i - historySize) until i) {
@@ -141,12 +248,29 @@ object BeatAnalyzer {
                 }
                 val localAvg = localSum / historySize
 
-                // Jika energi melonjak 1.45x dari rata-rata sekitar & jeda minimal 220ms
-                if (energy > localAvg * 1.45 && energy > 0.05 && (timeMs - lastNoteTime) >= 220L) {
+                if (energy > localAvg * difficulty.multiplier &&
+                    energy > 0.05 &&
+                    (timeMs - lastNoteEndTime) >= difficulty.minGapMs
+                ) {
                     var lane = Random.nextInt(4)
                     if (lane == lastLane) lane = (lane + 1) % 4
-                    notes.add(NoteData(timeMs, lane))
-                    lastNoteTime = timeMs
+
+                    // Cek apakah energi bertahan tinggi (sustain) untuk dijadikan Long Note
+                    var sustainWindows = 0
+                    var k = i + 1
+                    while (k < windowEnergies.size && sustainWindows < 25) {
+                        if (windowEnergies[k].second > localAvg * 1.1) {
+                            sustainWindows++
+                            k++
+                        } else {
+                            break
+                        }
+                    }
+
+                    val durationMs = if (sustainWindows >= 8) (sustainWindows * 40L) else 0L
+                    notes.add(NoteData(timeMs, lane, durationMs))
+
+                    lastNoteEndTime = timeMs + durationMs
                     lastLane = lane
                 }
             }
