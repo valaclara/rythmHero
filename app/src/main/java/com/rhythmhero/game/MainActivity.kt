@@ -7,6 +7,7 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.view.Gravity
 import android.view.View
 import android.widget.*
@@ -17,14 +18,11 @@ import kotlin.concurrent.thread
 
 class MainActivity : AppCompatActivity() {
 
-    private var selectedAudioUri: Uri? = null
-    private var selectedSongName: String = "Belum ada lagu dipilih"
-    private var pendingAction: String = "" // "AUTO", "RECORD", "PLAY_SAVED"
+    private var pendingAction: String = "" // "AUTO" atau "RECORD"
+    private var selectedDifficulty = Difficulty.NORMAL
     private var audioOffsetMs: Long = 0L
+    private var noteSpeedMultiplier: Float = 1.2f
     private var isInGame = false
-
-    private lateinit var tvSongStatus: TextView
-    private lateinit var tvOffsetValue: TextView
 
     private val audioPickerLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -38,14 +36,11 @@ class MainActivity : AppCompatActivity() {
                 )
             } catch (_: Exception) {}
 
-            selectedAudioUri = uri
-            selectedSongName = uri.lastPathSegment?.substringAfterLast("/") ?: "Lagu Custom.mp3"
-            tvSongStatus.text = "Lagu aktif: $selectedSongName"
+            val songTitle = getFileNameFromUri(uri)
 
             when (pendingAction) {
-                "AUTO" -> startAutoBeatMode(uri)
-                "RECORD" -> startRecordMode(uri)
-                "PLAY_SAVED" -> startSavedBeatMode(uri)
+                "AUTO" -> startAutoBeatMode(uri, songTitle)
+                "RECORD" -> startRecordMode(uri, songTitle)
             }
         }
     }
@@ -54,70 +49,108 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         val prefs = getSharedPreferences("rhythm_prefs", Context.MODE_PRIVATE)
         audioOffsetMs = prefs.getLong("offset_ms", 0L)
+        noteSpeedMultiplier = prefs.getFloat("note_speed", 1.2f)
         showMainMenu()
+    }
+
+    private fun getFileNameFromUri(uri: Uri): String {
+        var name: String? = null
+        if (uri.scheme == "content") {
+            contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) name = cursor.getString(idx)
+                }
+            }
+        }
+        return (name ?: uri.lastPathSegment?.substringAfterLast("/") ?: "Lagu Custom")
+            .substringBeforeLast(".")
     }
 
     private fun showMainMenu() {
         isInGame = false
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#0D0F14"))
+        }
+
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setBackgroundColor(Color.parseColor("#0D0F14"))
-            setPadding(56, 80, 56, 56)
+            setPadding(48, 64, 48, 64)
         }
 
         val title = TextView(this).apply {
             text = "RHYTHM HERO"
-            textSize = 34f
+            textSize = 32f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#00E676"))
             gravity = Gravity.CENTER
         }
 
         val subtitle = TextView(this).apply {
-            text = "Custom MP3 & Beat Recorder"
-            textSize = 15f
+            text = "v1.1 • Long Notes & Song Library"
+            textSize = 14f
             setTextColor(Color.LTGRAY)
             gravity = Gravity.CENTER
-            setPadding(0, 8, 0, 48)
+            setPadding(0, 6, 0, 36)
         }
 
-        tvSongStatus = TextView(this).apply {
-            text = "Lagu aktif: $selectedSongName"
-            textSize = 14f
-            setTextColor(Color.parseColor("#FFD740"))
-            gravity = Gravity.CENTER
-            setPadding(24, 24, 24, 24)
-            setBackgroundColor(Color.parseColor("#181C26"))
-        }
-
-        val btnAutoBeat = createMenuButton("1. MAIN INSTAN (AUTO-BEAT BASS)", "#00B0FF") {
-            pickAudioAndRun("AUTO")
-        }
-
-        val btnRecordBeat = createMenuButton("2. REKAM BEAT SENDIRI (AKURAT)", "#FF1744") {
+        // Tombol Aksi Utama
+        val btnRecordBeat = createButton("+ REKAM BEAT BARU (PILIH MP3)", "#FF1744", "#FFFFFF") {
             pickAudioAndRun("RECORD")
         }
 
-        val btnPlaySaved = createMenuButton("3. MAINKAN BEAT REKAMAN", "#00E676") {
-            pickAudioAndRun("PLAY_SAVED")
+        val btnAutoBeat = createButton("+ AUTO-BEAT GENERATOR (${selectedDifficulty.label.uppercase()})", "#00B0FF", "#0D0F14") {
+            showDifficultyDialog()
         }
 
-        // Pengaturan Kalibrasi Offset
-        tvOffsetValue = TextView(this).apply {
-            text = "Kalibrasi Audio Offset: ${audioOffsetMs} ms"
+        root.addView(title)
+        root.addView(subtitle)
+        root.addView(btnRecordBeat)
+        root.addView(createSpacer(16))
+        root.addView(btnAutoBeat)
+
+        // Bagian Pengaturan Gameplay (Speed & Offset)
+        val settingsBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#161A24"))
+            setPadding(32, 28, 32, 28)
+        }
+
+        val tvSpeed = TextView(this).apply {
+            text = "Kecepatan Not (Note Speed): ${String.format("%.1f", noteSpeedMultiplier)}x"
             textSize = 14f
             setTextColor(Color.WHITE)
-            setPadding(0, 48, 0, 12)
+        }
+
+        val seekSpeed = SeekBar(this).apply {
+            max = 15 // 1.0x sampai 2.5x
+            progress = ((noteSpeedMultiplier - 1.0f) * 10).toInt().coerceIn(0, 15)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    noteSpeedMultiplier = 1.0f + (p / 10f)
+                    tvSpeed.text = "Kecepatan Not (Note Speed): ${String.format("%.1f", noteSpeedMultiplier)}x"
+                    getSharedPreferences("rhythm_prefs", Context.MODE_PRIVATE)
+                        .edit().putFloat("note_speed", noteSpeedMultiplier).apply()
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+
+        val tvOffset = TextView(this).apply {
+            text = "Audio Offset: ${audioOffsetMs} ms"
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            setPadding(0, 20, 0, 0)
         }
 
         val seekOffset = SeekBar(this).apply {
-            max = 400 // -200ms sampai +200ms
+            max = 400
             progress = (audioOffsetMs + 200).toInt()
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
-                    audioOffsetMs = (progress - 200).toLong()
-                    tvOffsetValue.text = "Kalibrasi Audio Offset: ${audioOffsetMs} ms"
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    audioOffsetMs = (p - 200).toLong()
+                    tvOffset.text = "Audio Offset: ${audioOffsetMs} ms"
                     getSharedPreferences("rhythm_prefs", Context.MODE_PRIVATE)
                         .edit().putLong("offset_ms", audioOffsetMs).apply()
                 }
@@ -126,38 +159,168 @@ class MainActivity : AppCompatActivity() {
             })
         }
 
-        val hintText = TextView(this).apply {
-            text = "Tips: Geser (+) jika not terasa telat dari musik,\ngeser (-) jika not muncul terlalu cepat."
-            textSize = 12f
-            setTextColor(Color.GRAY)
-            gravity = Gravity.CENTER
-            setPadding(0, 12, 0, 0)
-        }
+        settingsBox.addView(tvSpeed)
+        settingsBox.addView(seekSpeed)
+        settingsBox.addView(tvOffset)
+        settingsBox.addView(seekOffset)
 
-        root.addView(title)
-        root.addView(subtitle)
-        root.addView(tvSongStatus)
-        root.addView(createSpacer(32))
-        root.addView(btnAutoBeat)
-        root.addView(createSpacer(20))
-        root.addView(btnRecordBeat)
-        root.addView(createSpacer(20))
-        root.addView(btnPlaySaved)
-        root.addView(tvOffsetValue)
-        root.addView(seekOffset)
-        root.addView(hintText)
+        root.addView(createSpacer(28))
+        root.addView(settingsBox)
 
-        setContentView(root)
-    }
-
-    private fun createMenuButton(label: String, hexColor: String, onClick: () -> Unit): Button {
-        return Button(this).apply {
-            text = label
+        // Daftar Lagu & Beatmap Tersimpan
+        val libraryHeader = TextView(this).apply {
+            text = "DAFTAR LAGU TERSIMPAN"
             textSize = 15f
             typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#FFD740"))
+            setPadding(0, 40, 0, 16)
+        }
+        root.addView(libraryHeader)
+
+        val savedSongs = BeatAnalyzer.getSavedSongs(this)
+        if (savedSongs.isEmpty()) {
+            val emptyLabel = TextView(this).apply {
+                text = "Belum ada lagu tersimpan.\nRekam beat atau buat Auto-Beat untuk menyimpannya di sini otomatis."
+                textSize = 13f
+                setTextColor(Color.GRAY)
+                setPadding(24, 32, 24, 32)
+                setBackgroundColor(Color.parseColor("#161A24"))
+            }
+            root.addView(emptyLabel)
+        } else {
+            for (song in savedSongs) {
+                root.addView(createSongCard(song))
+                root.addView(createSpacer(14))
+            }
+        }
+
+        scroll.addView(root)
+        setContentView(scroll)
+    }
+
+    private fun createSongCard(song: SavedSong): View {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#181D28"))
+            setPadding(28, 24, 28, 24)
+        }
+
+        val tvTitle = TextView(this).apply {
+            text = song.title
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+        }
+
+        val tvInfo = TextView(this).apply {
+            text = "${song.noteCount} Not tersimpan • Tap MAIN untuk langsung mulai"
+            textSize = 12f
+            setTextColor(Color.parseColor("#00E676"))
+            setPadding(0, 4, 0, 16)
+        }
+
+        val rowButtons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+
+        val btnPlay = Button(this).apply {
+            text = "▶ MAIN"
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#0D0F14"))
-            setBackgroundColor(Color.parseColor(hexColor))
-            setPadding(32, 36, 32, 36)
+            setBackgroundColor(Color.parseColor("#00E676"))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.4f)
+            setOnClickListener { playSavedSong(song) }
+        }
+
+        val btnShare = Button(this).apply {
+            text = "EXPORT JSON"
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#2A3244"))
+            val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.1f)
+            lp.setMargins(12, 0, 12, 0)
+            layoutParams = lp
+            setOnClickListener { shareBeatmapJson(song) }
+        }
+
+        val btnDelete = Button(this).apply {
+            text = "HAPUS"
+            textSize = 12f
+            setTextColor(Color.parseColor("#FF8A80"))
+            setBackgroundColor(Color.parseColor("#2A1D24"))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.9f)
+            setOnClickListener {
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Hapus Lagu?")
+                    .setMessage("Hapus '${song.title}' dari daftar tersimpan?")
+                    .setPositiveButton("Hapus") { _, _ ->
+                        BeatAnalyzer.deleteSavedSong(this@MainActivity, song.id)
+                        showMainMenu()
+                    }
+                    .setNegativeButton("Batal", null)
+                    .show()
+            }
+        }
+
+        rowButtons.addView(btnPlay)
+        rowButtons.addView(btnShare)
+        rowButtons.addView(btnDelete)
+
+        card.addView(tvTitle)
+        card.addView(tvInfo)
+        card.addView(rowButtons)
+        return card
+    }
+
+    private fun showDifficultyDialog() {
+        val items = arrayOf(
+            "Easy (Santai, cocok untuk pemula)",
+            "Normal (Seimbang sesuai ketukan utama)",
+            "Hard (Padat & cepat)"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("Pilih Tingkat Kesulitan Auto-Beat")
+            .setItems(items) { _, which ->
+                selectedDifficulty = when (which) {
+                    0 -> Difficulty.EASY
+                    2 -> Difficulty.HARD
+                    else -> Difficulty.NORMAL
+                }
+                pickAudioAndRun("AUTO")
+            }
+            .show()
+    }
+
+    private fun playSavedSong(song: SavedSong) {
+        val json = BeatAnalyzer.getBeatmapJsonById(this, song.id)
+        if (json == null) {
+            Toast.makeText(this, "Data beatmap tidak ditemukan.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val uri = Uri.parse(song.uriString)
+        val notes = BeatAnalyzer.jsonToNotes(json)
+        launchGameView(uri, song.title, isRecordMode = false, notes = notes)
+    }
+
+    private fun shareBeatmapJson(song: SavedSong) {
+        val json = BeatAnalyzer.getBeatmapJsonById(this, song.id) ?: return
+        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, "Beatmap Rhythm Hero - ${song.title}")
+            putExtra(Intent.EXTRA_TEXT, json)
+        }
+        startActivity(Intent.createChooser(sendIntent, "Bagikan Beatmap JSON"))
+    }
+
+    private fun createButton(label: String, bgHex: String, textHex: String, onClick: () -> Unit): Button {
+        return Button(this).apply {
+            text = label
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor(textHex))
+            setBackgroundColor(Color.parseColor(bgHex))
+            setPadding(24, 34, 24, 34)
             setOnClickListener { onClick() }
         }
     }
@@ -180,81 +343,72 @@ class MainActivity : AppCompatActivity() {
         audioPickerLauncher.launch(intent)
     }
 
-    private fun startAutoBeatMode(uri: Uri) {
+    private fun startAutoBeatMode(uri: Uri, songTitle: String) {
         val loadingDialog = AlertDialog.Builder(this)
-            .setTitle("Menganalisis Beat Lagu...")
-            .setMessage("Membaca gelombang bass & hentakan lagu, tunggu sebentar...")
+            .setTitle("Menganalisis Lagu (${selectedDifficulty.label})...")
+            .setMessage("Mendeteksi ketukan & long notes...")
             .setCancelable(false)
             .show()
 
         thread {
-            val generatedNotes = BeatAnalyzer.generateAutoBeats(this, uri)
+            val generatedNotes = BeatAnalyzer.generateAutoBeats(this, uri, selectedDifficulty)
             runOnUiThread {
                 loadingDialog.dismiss()
                 if (generatedNotes.isEmpty()) {
                     Toast.makeText(this, "Gagal membaca beat lagu ini.", Toast.LENGTH_LONG).show()
                 } else {
-                    launchGameView(uri, isRecordMode = false, notes = generatedNotes)
+                    // Otomatis simpan ke daftar lagu juga!
+                    BeatAnalyzer.saveSongWithBeatmap(this, "$songTitle [${selectedDifficulty.label}]", uri, generatedNotes)
+                    launchGameView(uri, songTitle, isRecordMode = false, notes = generatedNotes)
                 }
             }
         }
     }
 
-    private fun startRecordMode(uri: Uri) {
-        Toast.makeText(this, "Ketuk layar sesuai irama lagu!", Toast.LENGTH_SHORT).show()
-        launchGameView(uri, isRecordMode = true, notes = mutableListOf())
+    private fun startRecordMode(uri: Uri, songTitle: String) {
+        Toast.makeText(this, "Tap = Not Biasa | Tahan = Long Note", Toast.LENGTH_SHORT).show()
+        launchGameView(uri, songTitle, isRecordMode = true, notes = mutableListOf())
     }
 
-    private fun startSavedBeatMode(uri: Uri) {
-        val key = "beatmap_${uri.toString().hashCode()}"
-        val savedJson = getSharedPreferences("rhythm_beatmaps", Context.MODE_PRIVATE)
-            .getString(key, null)
-
-        if (savedJson == null) {
-            Toast.makeText(
-                this,
-                "Belum ada rekaman beat untuk lagu ini. Pilih menu nomor 2 dulu!",
-                Toast.LENGTH_LONG
-            ).show()
-            return
-        }
-
-        val notes = BeatAnalyzer.jsonToNotes(savedJson)
-        launchGameView(uri, isRecordMode = false, notes = notes)
-    }
-
-    private fun launchGameView(uri: Uri, isRecordMode: Boolean, notes: MutableList<NoteData>) {
+    private fun launchGameView(
+        uri: Uri,
+        songTitle: String,
+        isRecordMode: Boolean,
+        notes: MutableList<NoteData>
+    ) {
         isInGame = true
         val gameView = GameView(
             context = this,
             audioUri = uri,
             isRecordMode = isRecordMode,
             initialNotes = notes,
-            audioOffsetMs = audioOffsetMs
+            audioOffsetMs = audioOffsetMs,
+            noteSpeedMultiplier = noteSpeedMultiplier
         ) { score, maxCombo, recordedNotes ->
             if (isRecordMode && recordedNotes != null) {
-                val key = "beatmap_${uri.toString().hashCode()}"
-                val json = BeatAnalyzer.notesToJson(recordedNotes)
-                getSharedPreferences("rhythm_beatmaps", Context.MODE_PRIVATE)
-                    .edit().putString(key, json).apply()
+                BeatAnalyzer.saveSongWithBeatmap(this, songTitle, uri, recordedNotes)
 
                 AlertDialog.Builder(this)
-                    .setTitle("Beat Berhasil Disimpan!")
-                    .setMessage("Terekam ${recordedNotes.size} ketukan not.\nSekarang kamu bisa memainkannya di menu nomor 3!")
+                    .setTitle("Tersimpan Otomatis!")
+                    .setMessage("Lagu '$songTitle' (${recordedNotes.size} not) sudah masuk ke Daftar Lagu di Menu Utama.")
                     .setPositiveButton("Mainkan Sekarang") { _, _ ->
-                        launchGameView(uri, isRecordMode = false, notes = recordedNotes.toMutableList())
+                        launchGameView(uri, songTitle, isRecordMode = false, notes = recordedNotes.toMutableList())
                     }
-                    .setNegativeButton("Ke Menu") { _, _ -> showMainMenu() }
+                    .setNegativeButton("Ke Menu Utama") { _, _ -> showMainMenu() }
                     .setCancelable(false)
                     .show()
             } else {
                 AlertDialog.Builder(this)
                     .setTitle("Lagu Selesai!")
-                    .setMessage("Skor Akhir: $score\nMax Combo: ${maxCombo}x")
+                    .setMessage("$songTitle\n\nSkor Akhir: $score\nMax Combo: ${maxCombo}x")
                     .setPositiveButton("Main Lagi") { _, _ ->
-                        // Reset status not
-                        notes.forEach { it.hit = false; it.missed = false }
-                        launchGameView(uri, isRecordMode = false, notes = notes)
+                        notes.forEach {
+                            it.hit = false
+                            it.missed = false
+                            it.isHolding = false
+                            it.holdCompleted = false
+                        }
+                        launchGameView(uri, songTitle, isRecordMode = false, notes = notes)
                     }
                     .setNegativeButton("Menu Utama") { _, _ -> showMainMenu() }
                     .setCancelable(false)
