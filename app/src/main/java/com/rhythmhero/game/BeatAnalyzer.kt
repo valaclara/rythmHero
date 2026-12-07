@@ -46,7 +46,21 @@ data class SavedSong(
     val title: String,
     val uriString: String,
     val noteCount: Int,
-    val createdAt: Long
+    val createdAt: Long,
+    val highScore: Int = 0,
+    val bestAccuracy: Float = 0f,
+    val bestRank: String = "-"
+)
+
+data class GameResult(
+    val score: Int,
+    val maxCombo: Int,
+    val accuracy: Float,
+    val rank: String,
+    val perfectCount: Int,
+    val goodCount: Int,
+    val missCount: Int,
+    val recordedNotes: List<NoteData>?
 )
 
 private data class BandFrame(
@@ -67,6 +81,30 @@ private data class MelodyCandidate(
 )
 
 object BeatAnalyzer {
+
+    fun calculateRank(accuracy: Float, missCount: Int, totalNotes: Int): String {
+        if (totalNotes <= 0) return "-"
+        return when {
+            accuracy >= 99.5f && missCount == 0 -> "S+"
+            accuracy >= 95.0f -> "S"
+            accuracy >= 88.0f -> "A"
+            accuracy >= 78.0f -> "B"
+            accuracy >= 65.0f -> "C"
+            else -> "D"
+        }
+    }
+
+    fun rankPriority(rank: String): Int {
+        return when (rank) {
+            "S+" -> 6
+            "S" -> 5
+            "A" -> 4
+            "B" -> 3
+            "C" -> 2
+            "D" -> 1
+            else -> 0
+        }
+    }
 
     fun notesToJson(notes: List<NoteData>): String {
         val array = JSONArray()
@@ -101,7 +139,7 @@ object BeatAnalyzer {
         title: String,
         uri: Uri,
         notes: List<NoteData>
-    ) {
+    ): SavedSong {
         val songId = "${uri}_${title}".hashCode().toString()
         val prefs = context.getSharedPreferences("rhythm_library", Context.MODE_PRIVATE)
 
@@ -111,23 +149,84 @@ object BeatAnalyzer {
         val array = JSONArray(listJson)
         val newArray = JSONArray()
 
+        var existingHighScore = 0
+        var existingBestAccuracy = 0f
+        var existingBestRank = "-"
+
         for (i in 0 until array.length()) {
             val item = array.getJSONObject(i)
             if (item.getString("id") != songId) {
                 newArray.put(item)
+            } else {
+                existingHighScore = item.optInt("highScore", 0)
+                existingBestAccuracy = item.optDouble("bestAccuracy", 0.0).toFloat()
+                existingBestRank = item.optString("bestRank", "-")
             }
         }
 
+        val now = System.currentTimeMillis()
         val newEntry = JSONObject().apply {
             put("id", songId)
             put("title", title)
             put("uri", uri.toString())
             put("count", notes.size)
-            put("created", System.currentTimeMillis())
+            put("created", now)
+            put("highScore", existingHighScore)
+            put("bestAccuracy", existingBestAccuracy.toDouble())
+            put("bestRank", existingBestRank)
         }
         newArray.put(newEntry)
 
         prefs.edit().putString("song_list", newArray.toString()).apply()
+
+        return SavedSong(
+            id = songId,
+            title = title,
+            uriString = uri.toString(),
+            noteCount = notes.size,
+            createdAt = now,
+            highScore = existingHighScore,
+            bestAccuracy = existingBestAccuracy,
+            bestRank = existingBestRank
+        )
+    }
+
+    fun updateSongBestStats(
+        context: Context,
+        songId: String,
+        newScore: Int,
+        newAccuracy: Float,
+        newRank: String
+    ): Boolean {
+        val prefs = context.getSharedPreferences("rhythm_library", Context.MODE_PRIVATE)
+        val listJson = prefs.getString("song_list", "[]") ?: "[]"
+        val array = JSONArray(listJson)
+        val newArray = JSONArray()
+        var isNewHighScore = false
+
+        for (i in 0 until array.length()) {
+            val item = array.getJSONObject(i)
+            if (item.getString("id") == songId) {
+                val oldHigh = item.optInt("highScore", 0)
+                val oldAcc = item.optDouble("bestAccuracy", 0.0).toFloat()
+                val oldRank = item.optString("bestRank", "-")
+
+                if (newScore > oldHigh) {
+                    isNewHighScore = true
+                    item.put("highScore", newScore)
+                }
+                if (newAccuracy > oldAcc) {
+                    item.put("bestAccuracy", newAccuracy.toDouble())
+                }
+                if (rankPriority(newRank) > rankPriority(oldRank)) {
+                    item.put("bestRank", newRank)
+                }
+            }
+            newArray.put(item)
+        }
+
+        prefs.edit().putString("song_list", newArray.toString()).apply()
+        return isNewHighScore
     }
 
     fun getSavedSongs(context: Context): List<SavedSong> {
@@ -144,7 +243,10 @@ object BeatAnalyzer {
                     title = obj.getString("title"),
                     uriString = obj.getString("uri"),
                     noteCount = obj.getInt("count"),
-                    createdAt = obj.optLong("created", 0L)
+                    createdAt = obj.optLong("created", 0L),
+                    highScore = obj.optInt("highScore", 0),
+                    bestAccuracy = obj.optDouble("bestAccuracy", 0.0).toFloat(),
+                    bestRank = obj.optString("bestRank", "-")
                 )
             )
         }
@@ -212,7 +314,6 @@ object BeatAnalyzer {
             var isEOS = false
             val frames = mutableListOf<BandFrame>()
 
-            // Koefisien filter 1-pole IIR untuk 3-Band & Bandpass Gitar (250Hz - 2200Hz)
             val dt = 1.0 / sampleRate.toDouble()
             val rcLow = 1.0 / (2.0 * PI * 150.0)
             val alphaLow = dt / (rcLow + dt)
@@ -276,7 +377,6 @@ object BeatAnalyzer {
                             channelAcc = 0.0
                             channelIdx = 0
 
-                            // Filter Bass, Treble, Mid
                             val low = prevLow + alphaLow * (mono - prevLow)
                             prevLow = low
 
@@ -285,7 +385,6 @@ object BeatAnalyzer {
 
                             val mid = mono - low - high
 
-                            // Bandpass khusus Gitar/Melodi (250Hz - 2200Hz)
                             val gHp = alphaGuitarHp * (prevGuitarHp + mono - prevMono)
                             prevGuitarHp = gHp
                             val gBand = prevGuitarLp + alphaGuitarLp * (gHp - prevGuitarLp)
@@ -363,9 +462,6 @@ object BeatAnalyzer {
         return notes
     }
 
-    /**
-     * Estimasi tinggi nada (Hz) dan kejernihan harmonik (0..1) menggunakan autokorelasi cepat
-     */
     private fun estimatePitchAndClarity(
         samples: DoubleArray,
         length: Int,
@@ -377,7 +473,6 @@ object BeatAnalyzer {
         }
         if (energy0 <= 1e-8) return Pair(0.0, 0.0)
 
-        // Rentang nada gitar & melodi: 82 Hz (Low E) sampai 1050 Hz
         val minLag = (sampleRate / 1050).coerceAtLeast(8)
         val maxLag = (sampleRate / 82).coerceAtMost(length / 2)
         if (maxLag <= minLag + 2) return Pair(0.0, 0.0)
@@ -385,7 +480,6 @@ object BeatAnalyzer {
         var bestLag = minLag
         var bestCorr = -1.0
 
-        // Pencarian kasar step 2 agar ultra-cepat
         var lag = minLag
         while (lag <= maxLag) {
             var corr = 0.0
@@ -400,7 +494,6 @@ object BeatAnalyzer {
             lag += 2
         }
 
-        // Pencarian halus di sekitar bestLag
         val refineStart = (bestLag - 2).coerceAtLeast(minLag)
         val refineEnd = (bestLag + 2).coerceAtMost(maxLag)
         for (rLag in refineStart..refineEnd) {
@@ -420,11 +513,6 @@ object BeatAnalyzer {
         return Pair(pitchHz, clarity)
     }
 
-    /**
-     * Mode Melodi (Gitar & Lead):
-     * Mengabaikan pukulan drum berisik (clarity rendah), melacak petikan & perubahan nada gitar,
-     * lalu memetakan naik-turunnya frekuensi ke 4 jalur (Hijau -> Merah -> Kuning -> Biru).
-     */
     private fun buildMelodyGuitarNotes(
         frames: List<BandFrame>,
         difficulty: Difficulty,
@@ -468,7 +556,6 @@ object BeatAnalyzer {
                     avgOnset > 1e-6 &&
                     (guitarOnset[i] / avgOnset) > (difficulty.onsetSensitivity * 0.92)
 
-            // Deteksi perubahan nada legato / slide pada solo gitar (>= 1.5 semitone)
             val semitoneJump = if (lastPitchHz > 80.0) {
                 abs(12.0 * ln(f.pitchHz / lastPitchHz) / ln(2.0))
             } else {
@@ -481,7 +568,6 @@ object BeatAnalyzer {
             if (!isPluckPeak && !isPitchChange) continue
             if ((f.timeMs - lastCandidateTime) < difficulty.minGapMs) continue
 
-            // Cek sustain nada gitar untuk Long Note (toleransi vibrato/bend ±2.5 semitone)
             var sustainFrames = 0
             var k = i + 1
             val baseEnergy = f.guitarEnergy * 0.65
@@ -512,7 +598,6 @@ object BeatAnalyzer {
 
         if (candidates.isEmpty()) return mutableListOf()
 
-        // Hitung kuantil nada lagu (P25, P50, P75) agar 4 jalur merata mengikuti karakter gitar lagu
         val sortedPitches = candidates.map { it.pitchHz }.sorted()
         val p25 = sortedPitches[(sortedPitches.size * 0.25).toInt()]
         val p50 = sortedPitches[(sortedPitches.size * 0.50).toInt()]
@@ -525,13 +610,12 @@ object BeatAnalyzer {
 
         for (cand in candidates) {
             var lane = when {
-                cand.pitchHz <= p25 -> 0 // Hijau (Nada Rendah)
-                cand.pitchHz <= p50 -> 1 // Merah (Nada Menengah-Bawah)
-                cand.pitchHz <= p75 -> 2 // Kuning (Nada Menengah-Atas)
-                else -> 3                // Biru (Nada Tinggi / Solo)
+                cand.pitchHz <= p25 -> 0
+                cand.pitchHz <= p50 -> 1
+                cand.pitchHz <= p75 -> 2
+                else -> 3
             }
 
-            // Pastikan arah gerakan jari sesuai dengan naik-turunnya nada melodi
             if (prevPitch > 0.0 && prevLane >= 0) {
                 val semiDiff = 12.0 * ln(cand.pitchHz / prevPitch) / ln(2.0)
                 if (semiDiff >= 1.2 && lane <= prevLane && prevLane < 3) {
@@ -559,10 +643,6 @@ object BeatAnalyzer {
         return notes
     }
 
-    /**
-     * Mode Ketukan (Drum & Bass):
-     * 3-Band Onset Detection + Auto-BPM Grid Quantization + Chord Notes
-     */
     private fun buildRhythmBeatNotes(
         frames: List<BandFrame>,
         difficulty: Difficulty,
@@ -582,7 +662,6 @@ object BeatAnalyzer {
             combinedOnset[i] = (lowOnset[i] * 1.6) + (midOnset[i] * 1.2) + (highOnset[i] * 0.8)
         }
 
-        // Estimasi BPM lagu (75 - 175 BPM)
         val minLag = (60.0 / (175.0 * 0.02)).toInt().coerceAtLeast(15)
         val maxLag = (60.0 / (75.0 * 0.02)).toInt().coerceAtMost(45)
         var bestLag = 25

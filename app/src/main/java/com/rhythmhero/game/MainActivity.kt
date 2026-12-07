@@ -76,6 +76,18 @@ class MainActivity : AppCompatActivity() {
             .substringBeforeLast(".")
     }
 
+    private fun getRankBadgeHex(rank: String): String {
+        return when (rank) {
+            "S+" -> "#00E5FF"
+            "S" -> "#FFD740"
+            "A" -> "#00E676"
+            "B" -> "#40C4FF"
+            "C" -> "#FFAB40"
+            "D" -> "#FF5252"
+            else -> "#9E9E9E"
+        }
+    }
+
     private fun showMainMenu() {
         isInGame = false
         activeGameView = null
@@ -91,7 +103,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val screenWidth = resources.displayMetrics.widthPixels
-        val contentWidth = (screenWidth * 0.72f).toInt().coerceAtLeast(600)
+        val contentWidth = (screenWidth * 0.74f).toInt().coerceAtLeast(620)
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -107,7 +119,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val subtitle = TextView(this).apply {
-            text = "v1.3 • Dual Auto-Beat & Auto Star Power 2x"
+            text = "v1.4 • GH 3D Gems • High Score, Akurasi & Rank"
             textSize = 13f
             setTextColor(Color.LTGRAY)
             gravity = Gravity.CENTER
@@ -236,18 +248,47 @@ class MainActivity : AppCompatActivity() {
             setPadding(24, 20, 24, 20)
         }
 
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
         val tvTitle = TextView(this).apply {
             text = song.title
             textSize = 16f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val tvRankBadge = TextView(this).apply {
+            text = if (song.bestRank != "-") "RANK ${song.bestRank}" else "BARU"
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor(getRankBadgeHex(song.bestRank)))
+            setBackgroundColor(Color.parseColor("#10141D"))
+            setPadding(16, 6, 16, 6)
+        }
+
+        headerRow.addView(tvTitle)
+        headerRow.addView(tvRankBadge)
+
+        val statsText = if (song.highScore > 0 || song.bestRank != "-") {
+            String.format(
+                "%d Not • High Score: %d • Akurasi Terbaik: %.1f%%",
+                song.noteCount,
+                song.highScore,
+                song.bestAccuracy
+            )
+        } else {
+            "${song.noteCount} Not tersimpan • Belum dimainkan"
         }
 
         val tvInfo = TextView(this).apply {
-            text = "${song.noteCount} Not tersimpan • Tap MAIN untuk langsung mulai"
+            text = statsText
             textSize = 12f
             setTextColor(Color.parseColor("#00E676"))
-            setPadding(0, 4, 0, 14)
+            setPadding(0, 6, 0, 14)
         }
 
         val rowButtons = LinearLayout(this).apply {
@@ -298,7 +339,7 @@ class MainActivity : AppCompatActivity() {
         rowButtons.addView(btnShare)
         rowButtons.addView(btnDelete)
 
-        card.addView(tvTitle)
+        card.addView(headerRow)
         card.addView(tvInfo)
         card.addView(rowButtons)
         return card
@@ -345,7 +386,14 @@ class MainActivity : AppCompatActivity() {
         }
         val uri = Uri.parse(song.uriString)
         val notes = BeatAnalyzer.jsonToNotes(json)
-        launchGameView(uri, song.title, isRecordMode = false, notes = notes)
+        launchGameView(
+            uri = uri,
+            songTitle = song.title,
+            songId = song.id,
+            savedHighScore = song.highScore,
+            isRecordMode = false,
+            notes = notes
+        )
     }
 
     private fun shareBeatmapJson(song: SavedSong) {
@@ -414,8 +462,15 @@ class MainActivity : AppCompatActivity() {
                     Toast.makeText(this, "Gagal membaca nada/beat lagu ini.", Toast.LENGTH_LONG).show()
                 } else {
                     val savedTitle = "$songTitle [${selectedScanMode.shortTag} - ${selectedDifficulty.label}]"
-                    BeatAnalyzer.saveSongWithBeatmap(this, savedTitle, uri, generatedNotes)
-                    launchGameView(uri, savedTitle, isRecordMode = false, notes = generatedNotes)
+                    val savedSong = BeatAnalyzer.saveSongWithBeatmap(this, savedTitle, uri, generatedNotes)
+                    launchGameView(
+                        uri = uri,
+                        songTitle = savedTitle,
+                        songId = savedSong.id,
+                        savedHighScore = savedSong.highScore,
+                        isRecordMode = false,
+                        notes = generatedNotes
+                    )
                 }
             }
         }
@@ -423,13 +478,22 @@ class MainActivity : AppCompatActivity() {
 
     private fun startRecordMode(uri: Uri, songTitle: String) {
         Toast.makeText(this, "Bersiap 3 detik sebelum musik mulai!", Toast.LENGTH_SHORT).show()
-        launchGameView(uri, songTitle, isRecordMode = true, notes = mutableListOf())
+        launchGameView(
+            uri = uri,
+            songTitle = songTitle,
+            songId = null,
+            savedHighScore = 0,
+            isRecordMode = true,
+            notes = mutableListOf()
+        )
     }
 
     private fun showPauseDialog(
         gameView: GameView,
         uri: Uri,
         songTitle: String,
+        songId: String?,
+        savedHighScore: Int,
         isRecordMode: Boolean,
         notes: MutableList<NoteData>
     ) {
@@ -442,7 +506,7 @@ class MainActivity : AppCompatActivity() {
             .setNeutralButton("RESTART") { _, _ ->
                 gameView.stopGame(completed = false)
                 if (isRecordMode) {
-                    launchGameView(uri, songTitle, isRecordMode = true, notes = mutableListOf())
+                    launchGameView(uri, songTitle, null, 0, isRecordMode = true, notes = mutableListOf())
                 } else {
                     notes.forEach {
                         it.hit = false
@@ -450,7 +514,7 @@ class MainActivity : AppCompatActivity() {
                         it.isHolding = false
                         it.holdCompleted = false
                     }
-                    launchGameView(uri, songTitle, isRecordMode = false, notes = notes)
+                    launchGameView(uri, songTitle, songId, savedHighScore, isRecordMode = false, notes = notes)
                 }
             }
             .setNegativeButton("QUIT") { _, _ ->
@@ -464,6 +528,8 @@ class MainActivity : AppCompatActivity() {
     private fun launchGameView(
         uri: Uri,
         songTitle: String,
+        songId: String?,
+        savedHighScore: Int,
         isRecordMode: Boolean,
         notes: MutableList<NoteData>
     ) {
@@ -474,30 +540,69 @@ class MainActivity : AppCompatActivity() {
             audioUri = uri,
             isRecordMode = isRecordMode,
             initialNotes = notes,
+            savedHighScore = savedHighScore,
             audioOffsetMs = audioOffsetMs,
             noteSpeedMultiplier = noteSpeedMultiplier,
             onPauseRequested = {
-                showPauseDialog(gameView, uri, songTitle, isRecordMode, notes)
+                showPauseDialog(gameView, uri, songTitle, songId, savedHighScore, isRecordMode, notes)
             },
-            onGameFinished = { score, maxCombo, recordedNotes ->
+            onGameFinished = { result ->
                 isInGame = false
                 activeGameView = null
-                if (isRecordMode && recordedNotes != null) {
-                    BeatAnalyzer.saveSongWithBeatmap(this, songTitle, uri, recordedNotes)
+                if (isRecordMode && result.recordedNotes != null) {
+                    val savedSong = BeatAnalyzer.saveSongWithBeatmap(this, songTitle, uri, result.recordedNotes)
 
                     AlertDialog.Builder(this)
                         .setTitle("Tersimpan Otomatis!")
-                        .setMessage("Lagu '$songTitle' (${recordedNotes.size} not) sudah masuk ke Daftar Lagu di Menu Utama.")
+                        .setMessage("Lagu '$songTitle' (${result.recordedNotes.size} not) sudah masuk ke Daftar Lagu di Menu Utama.")
                         .setPositiveButton("Mainkan Sekarang") { _, _ ->
-                            launchGameView(uri, songTitle, isRecordMode = false, notes = recordedNotes.toMutableList())
+                            launchGameView(
+                                uri = uri,
+                                songTitle = songTitle,
+                                songId = savedSong.id,
+                                savedHighScore = 0,
+                                isRecordMode = false,
+                                notes = result.recordedNotes.toMutableList()
+                            )
                         }
                         .setNegativeButton("Ke Menu Utama") { _, _ -> showMainMenu() }
                         .setCancelable(false)
                         .show()
                 } else {
+                    var isNewRecord = false
+                    var latestBestScore = maxOf(savedHighScore, result.score)
+                    if (songId != null) {
+                        isNewRecord = BeatAnalyzer.updateSongBestStats(
+                            context = this,
+                            songId = songId,
+                            newScore = result.score,
+                            newAccuracy = result.accuracy,
+                            newRank = result.rank
+                        )
+                        val updatedSong = BeatAnalyzer.getSavedSongs(this).firstOrNull { it.id == songId }
+                        if (updatedSong != null) {
+                            latestBestScore = updatedSong.highScore
+                        }
+                    }
+
+                    val recordBanner = if (isNewRecord) "★ NEW HIGH SCORE! ★\n\n" else ""
+                    val summaryMessage = String.format(
+                        "%s%s\n\nRank: %s\nAkurasi: %.1f%%\nSkor Akhir: %d\nHigh Score: %d\nMax Combo: %dx\n\nPerfect: %d  •  Good: %d  •  Miss: %d",
+                        recordBanner,
+                        songTitle,
+                        result.rank,
+                        result.accuracy,
+                        result.score,
+                        latestBestScore,
+                        result.maxCombo,
+                        result.perfectCount,
+                        result.goodCount,
+                        result.missCount
+                    )
+
                     AlertDialog.Builder(this)
-                        .setTitle("Lagu Selesai!")
-                        .setMessage("$songTitle\n\nSkor Akhir: $score\nMax Combo: ${maxCombo}x")
+                        .setTitle("Lagu Selesai! [Rank ${result.rank}]")
+                        .setMessage(summaryMessage)
                         .setPositiveButton("Main Lagi") { _, _ ->
                             notes.forEach {
                                 it.hit = false
@@ -505,7 +610,14 @@ class MainActivity : AppCompatActivity() {
                                 it.isHolding = false
                                 it.holdCompleted = false
                             }
-                            launchGameView(uri, songTitle, isRecordMode = false, notes = notes)
+                            launchGameView(
+                                uri = uri,
+                                songTitle = songTitle,
+                                songId = songId,
+                                savedHighScore = latestBestScore,
+                                isRecordMode = false,
+                                notes = notes
+                            )
                         }
                         .setNegativeButton("Menu Utama") { _, _ -> showMainMenu() }
                         .setCancelable(false)
