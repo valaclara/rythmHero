@@ -10,6 +10,7 @@ import android.os.Vibrator
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.math.abs
 
 class GameView(
@@ -36,7 +37,7 @@ class GameView(
 
     private val lanePressed = BooleanArray(4)
     private val recordPressStartTime = LongArray(4) { -1L }
-    private val recordedNotes = mutableListOf<NoteData>()
+    private val recordedNotes = CopyOnWriteArrayList<NoteData>()
     private val notes = initialNotes
 
     private val noteTravelTimeMs = (1400f / noteSpeedMultiplier).toLong()
@@ -86,22 +87,31 @@ class GameView(
 
     override fun run() {
         while (isRunning) {
-            val canvas = holder.lockCanvas()
-            if (canvas != null) {
-                try {
+            if (!holder.surface.isValid) continue
+            var canvas: Canvas? = null
+            try {
+                canvas = holder.lockCanvas()
+                if (canvas != null) {
                     update()
                     drawGame(canvas)
-                } finally {
-                    holder.unlockCanvasAndPost(canvas)
+                }
+            } catch (e: Exception) {
+                e.printStackTrace()
+            } finally {
+                if (canvas != null) {
+                    try {
+                        holder.unlockCanvasAndPost(canvas)
+                    } catch (_: Exception) {}
                 }
             }
         }
     }
 
     private fun getCurrentSongTime(): Long {
+        val player = mediaPlayer ?: return audioOffsetMs
         val rawPos = try {
-            mediaPlayer?.currentPosition?.toLong() ?: 0L
-        } catch (e: Exception) {
+            player.currentPosition.toLong()
+        } catch (_: Exception) {
             0L
         }
         return rawPos + audioOffsetMs
@@ -378,7 +388,21 @@ class GameView(
 
     fun stopGame(completed: Boolean) {
         if (!isRunning) return
+        val currentTime = getCurrentSongTime()
         isRunning = false
+
+        if (isRecordMode) {
+            for (lane in 0 until 4) {
+                if (recordPressStartTime[lane] >= 0L) {
+                    val startTime = recordPressStartTime[lane]
+                    val holdDuration = (currentTime - startTime).coerceAtLeast(0L)
+                    val finalDuration = if (holdDuration >= 220L) holdDuration else 0L
+                    recordedNotes.add(NoteData(startTime, lane, finalDuration))
+                    recordPressStartTime[lane] = -1L
+                }
+            }
+        }
+
         try {
             mediaPlayer?.stop()
             mediaPlayer?.release()
@@ -400,5 +424,8 @@ class GameView(
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         stopGame(completed = false)
+        try {
+            gameThread?.join(500)
+        } catch (_: Exception) {}
     }
 }
