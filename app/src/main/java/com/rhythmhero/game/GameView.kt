@@ -12,14 +12,11 @@ import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import java.util.concurrent.CopyOnWriteArrayList
-import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.ceil
-import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
-import kotlin.math.sin
 
 class GameView(
     context: Context,
@@ -62,14 +59,14 @@ class GameView(
     )
 
     private val laneDarkColors = intArrayOf(
-        Color.parseColor("#006B35"),
-        Color.parseColor("#8E001C"),
-        Color.parseColor("#8A7D00"),
-        Color.parseColor("#00527A")
+        Color.parseColor("#007A3D"),
+        Color.parseColor("#9E0022"),
+        Color.parseColor("#9E8E00"),
+        Color.parseColor("#006094")
     )
 
     private val lanePressed = BooleanArray(4)
-    private val laneFlameIntensity = FloatArray(4)
+    private val laneHitFlash = FloatArray(4)
     private val recordPressStartTime = LongArray(4) { -1L }
     private val recordedNotes = CopyOnWriteArrayList<NoteData>()
     private val notes = initialNotes
@@ -91,20 +88,17 @@ class GameView(
     private var judgementAlpha = 0
 
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val highwayPath = Path()
-    private val railPath = Path()
+    private val trapezoidPath = Path()
+    private val laneHighlightPath = Path()
     private val holdRibbonPath = Path()
-    private val gemPath = Path()
-    private val flamePath = Path()
 
-    // Dimensi perspektif papan melengkung (bagian bawah dibuat lebih lebar ala Guitar Hero)
+    // Dimensi papan trapesium dengan bagian bawah sedikit lebih lebar
     private var centerX = 0f
     private var topHalfWidth = 0f
     private var bottomHalfWidth = 0f
-    private var hitLineBaseY = 0f
+    private var hitLineY = 0f
     private var hitLineHalfWidth = 0f
-    private var baseNoteRadiusX = 48f
-    private val perspectivePower = 1.36f
+    private var baseNoteRadiusX = 46f
 
     init {
         holder.addCallback(this)
@@ -125,32 +119,24 @@ class GameView(
 
     private fun calculateLayoutDimensions(w: Int, h: Int) {
         centerX = w / 2f
-        topHalfWidth = (w * 0.068f).coerceAtLeast(64f)
-        // Bagian bawah papan diperlebar agar fret 4 jalur terasa luas dan mantap
-        bottomHalfWidth = (w * 0.37f).coerceIn(h * 0.52f, w * 0.42f)
-        hitLineBaseY = h * 0.83f
-        hitLineHalfWidth = getHalfWidthAtY(hitLineBaseY)
+        topHalfWidth = (w * 0.085f).coerceAtLeast(72f)
+        // Bagian bawah trapesium dibuat agak lebar agar 4 jalur terasa lebih lega
+        bottomHalfWidth = (w * 0.345f).coerceIn(h * 0.48f, w * 0.39f)
+        hitLineY = h * 0.84f
+        hitLineHalfWidth = getHalfWidthAtY(hitLineY)
         val hitLaneWidth = (hitLineHalfWidth * 2f) / 4f
-        baseNoteRadiusX = min(hitLaneWidth * 0.37f, h * 0.092f)
+        baseNoteRadiusX = min(hitLaneWidth * 0.36f, h * 0.088f)
     }
 
     private fun getHalfWidthAtY(y: Float): Float {
         if (height <= 0) return bottomHalfWidth
-        val yNorm = (y / height.toFloat()).coerceIn(0f, 1.15f)
-        val curve = yNorm.pow(perspectivePower)
-        return topHalfWidth + (bottomHalfWidth - topHalfWidth) * curve
+        val t = (y / height.toFloat()).coerceIn(0f, 1.15f)
+        return topHalfWidth + (bottomHalfWidth - topHalfWidth) * t
     }
 
     private fun getHighwayX(u: Float, y: Float): Float {
         val halfW = getHalfWidthAtY(y)
         return centerX + ((u - 0.5f) * 2f * halfW)
-    }
-
-    private fun getTargetYForLane(lane: Int): Float {
-        val u = (lane + 0.5f) / 4f
-        val distFromCenter = abs(u - 0.5f) * 2f
-        val arcDrop = (1f - distFromCenter * distFromCenter) * (height * 0.016f)
-        return hitLineBaseY + arcDrop
     }
 
     private fun startAudioAndLoop() {
@@ -339,10 +325,9 @@ class GameView(
             }
         }
 
-        // Redupkan intensitas nyala api fret secara halus
         for (i in 0 until 4) {
-            if (laneFlameIntensity[i] > 0f) {
-                laneFlameIntensity[i] = (laneFlameIntensity[i] - (dtMs / 240f)).coerceAtLeast(0f)
+            if (laneHitFlash[i] > 0f) {
+                laneHitFlash[i] = (laneHitFlash[i] - (dtMs / 200f)).coerceAtLeast(0f)
             }
         }
 
@@ -373,7 +358,7 @@ class GameView(
                 if (currentTime >= endTime) {
                     note.isHolding = false
                     note.holdCompleted = true
-                    laneFlameIntensity[note.lane] = 1.0f
+                    laneHitFlash[note.lane] = 1.0f
                     addScore(100 * multiplier)
                     showJudgement(
                         if (isStarPowerActive) "HOLD 2X! +200" else "HOLD COMPLETE!",
@@ -387,324 +372,168 @@ class GameView(
                         showJudgement("RELEASED EARLY", Color.parseColor("#FF8A80"))
                     }
                 } else {
-                    // Pertahankan nyala api selama menahan Long Note
-                    laneFlameIntensity[note.lane] = 0.85f
+                    laneHitFlash[note.lane] = 0.75f
                     addScore(2 * multiplier)
                 }
             }
         }
     }
 
-    private fun drawCurvedHighway(canvas: Canvas, currentTime: Long) {
-        val steps = 28
+    private fun drawTrapezoidBoard(canvas: Canvas, currentTime: Long) {
         val h = height.toFloat()
 
-        // 1. Badan papan fretboard gelap 3D
-        highwayPath.reset()
-        highwayPath.moveTo(getHighwayX(0f, 0f), 0f)
-        for (s in 1..steps) {
-            val y = (h * s) / steps.toFloat()
-            highwayPath.lineTo(getHighwayX(0f, y), y)
-        }
-        for (s in steps downTo 0) {
-            val y = (h * s) / steps.toFloat()
-            highwayPath.lineTo(getHighwayX(1f, y), y)
-        }
-        highwayPath.close()
+        // 1. Badan papan trapesium
+        trapezoidPath.reset()
+        trapezoidPath.moveTo(getHighwayX(0f, 0f), 0f)
+        trapezoidPath.lineTo(getHighwayX(0f, h), h)
+        trapezoidPath.lineTo(getHighwayX(1f, h), h)
+        trapezoidPath.lineTo(getHighwayX(1f, 0f), 0f)
+        trapezoidPath.close()
 
         paint.style = Paint.Style.FILL
-        paint.color = if (isStarPowerActive) Color.parseColor("#081721") else Color.parseColor("#090B10")
-        canvas.drawPath(highwayPath, paint)
+        paint.color = if (isStarPowerActive) Color.parseColor("#091B26") else Color.parseColor("#111520")
+        canvas.drawPath(trapezoidPath, paint)
 
-        // 2. Garis fret melintang & ornamen fretboard bergerak mengikuti tempo
-        val fretCycleMs = 650L
-        val scrollOffset = ((currentTime % fretCycleMs + fretCycleMs) % fretCycleMs).toFloat() / fretCycleMs.toFloat()
+        // 2. Garis beat melintang tipis bergerak mengikuti tempo
+        val beatCycleMs = 650L
+        val scrollOffset = ((currentTime % beatCycleMs + beatCycleMs) % beatCycleMs).toFloat() / beatCycleMs.toFloat()
         paint.style = Paint.Style.STROKE
-        for (fIdx in 0..5) {
-            val normPos = ((fIdx + scrollOffset) / 6f).coerceIn(0f, 1f)
-            val fretY = normPos.pow(1.35f) * hitLineBaseY
-            if (fretY > 8f) {
-                val leftX = getHighwayX(0f, fretY)
-                val rightX = getHighwayX(1f, fretY)
-                paint.color = if (isStarPowerActive) Color.parseColor("#13384A") else Color.parseColor("#1A1F2C")
-                paint.strokeWidth = (1.5f + normPos * 2.5f)
-                canvas.drawLine(leftX, fretY, rightX, fretY, paint)
+        for (idx in 0..5) {
+            val norm = ((idx + scrollOffset) / 6f).coerceIn(0f, 1f)
+            val lineY = norm.pow(1.22f) * hitLineY
+            if (lineY > 8f) {
+                paint.color = if (isStarPowerActive) Color.parseColor("#12394D") else Color.parseColor("#1B2130")
+                paint.strokeWidth = 2f
+                canvas.drawLine(getHighwayX(0f, lineY), lineY, getHighwayX(1f, lineY), lineY, paint)
             }
         }
 
-        // 3. Sorotan jalur saat ditekan
+        // 3. Sorotan trapesium tiap jalur saat tombol ditekan
         for (lane in 0 until 4) {
             if (lanePressed[lane]) {
                 val uLeft = lane / 4f
                 val uRight = (lane + 1) / 4f
-                railPath.reset()
-                railPath.moveTo(getHighwayX(uLeft, 0f), 0f)
-                for (s in 1..steps) {
-                    val y = (h * s) / steps.toFloat()
-                    railPath.lineTo(getHighwayX(uLeft, y), y)
-                }
-                for (s in steps downTo 0) {
-                    val y = (h * s) / steps.toFloat()
-                    railPath.lineTo(getHighwayX(uRight, y), y)
-                }
-                railPath.close()
+                laneHighlightPath.reset()
+                laneHighlightPath.moveTo(getHighwayX(uLeft, 0f), 0f)
+                laneHighlightPath.lineTo(getHighwayX(uLeft, h), h)
+                laneHighlightPath.lineTo(getHighwayX(uRight, h), h)
+                laneHighlightPath.lineTo(getHighwayX(uRight, 0f), 0f)
+                laneHighlightPath.close()
 
                 paint.style = Paint.Style.FILL
                 paint.color = if (isStarPowerActive) Color.parseColor("#00E5FF") else laneColors[lane]
-                paint.alpha = 42
-                canvas.drawPath(railPath, paint)
+                paint.alpha = 40
+                canvas.drawPath(laneHighlightPath, paint)
                 paint.alpha = 255
             }
         }
 
-        // 4. Empat senar gitar di tengah tiap jalur (seperti Guitar Hero)
+        // 4. Garis pembatas 4 jalur & sisi luar trapesium
         paint.style = Paint.Style.STROKE
-        for (lane in 0 until 4) {
-            val uString = (lane + 0.5f) / 4f
-            railPath.reset()
-            railPath.moveTo(getHighwayX(uString, 0f), 0f)
-            for (s in 1..steps) {
-                val y = (h * s) / steps.toFloat()
-                railPath.lineTo(getHighwayX(uString, y), y)
-            }
-            paint.color = if (isStarPowerActive) Color.parseColor("#1E5266") else Color.parseColor("#2A3040")
-            paint.strokeWidth = 2.2f
-            canvas.drawPath(railPath, paint)
-        }
-
-        // 5. Pembatas jalur & rel samping metalik papan
         for (div in 0..4) {
             val u = div / 4f
-            val isOuterRail = (div == 0 || div == 4)
-
-            railPath.reset()
-            railPath.moveTo(getHighwayX(u, 0f), 0f)
-            for (s in 1..steps) {
-                val y = (h * s) / steps.toFloat()
-                railPath.lineTo(getHighwayX(u, y), y)
-            }
-
+            val isOuterEdge = (div == 0 || div == 4)
             paint.color = when {
-                isOuterRail && isStarPowerActive -> Color.parseColor("#00E5FF")
-                isOuterRail -> Color.parseColor("#90A4AE")
-                isStarPowerActive -> Color.parseColor("#164254")
-                else -> Color.parseColor("#202634")
+                isOuterEdge && isStarPowerActive -> Color.parseColor("#00E5FF")
+                isOuterEdge -> Color.parseColor("#546E7A")
+                isStarPowerActive -> Color.parseColor("#164659")
+                else -> Color.parseColor("#232A3B")
             }
-            paint.strokeWidth = if (isOuterRail) (if (isStarPowerActive) 8f else 6f) else 2f
-            canvas.drawPath(railPath, paint)
+            paint.strokeWidth = if (isOuterEdge) 5f else 2.5f
+            canvas.drawLine(getHighwayX(u, 0f), 0f, getHighwayX(u, h), h, paint)
         }
 
-        // 6. Garis busur target pukul melintang
-        railPath.reset()
-        val arcSteps = 20
-        for (s in 0..arcSteps) {
-            val u = s / arcSteps.toFloat()
-            val distFromCenter = abs(u - 0.5f) * 2f
-            val y = hitLineBaseY + (1f - distFromCenter * distFromCenter) * (h * 0.016f)
-            val x = getHighwayX(u, y)
-            if (s == 0) railPath.moveTo(x, y) else railPath.lineTo(x, y)
-        }
-        paint.style = Paint.Style.STROKE
-        paint.color = if (isStarPowerActive) Color.parseColor("#00E5FF") else Color.parseColor("#B0BEC5")
-        paint.alpha = if (isStarPowerActive) 220 else 150
-        paint.strokeWidth = if (isStarPowerActive) 6f else 4f
-        canvas.drawPath(railPath, paint)
+        // 5. Garis batas target pukul horizontal
+        val hitLeftX = getHighwayX(0f, hitLineY)
+        val hitRightX = getHighwayX(1f, hitLineY)
+        paint.color = if (isStarPowerActive) Color.parseColor("#00E5FF") else Color.parseColor("#90A4AE")
+        paint.alpha = if (isStarPowerActive) 210 else 135
+        paint.strokeWidth = if (isStarPowerActive) 5f else 3.5f
+        canvas.drawLine(hitLeftX, hitLineY, hitRightX, hitLineY, paint)
         paint.alpha = 255
 
-        // 7. Tombol 4 Fret Metalik ala Guitar Hero (Hijau, Merah, Kuning, Biru)
+        // 6. Tombol target 4 jalur di bagian bawah trapesium
         for (lane in 0 until 4) {
             val uCenter = (lane + 0.5f) / 4f
-            val targetY = getTargetYForLane(lane)
-            val cx = getHighwayX(uCenter, targetY)
-            val scale = (getHalfWidthAtY(targetY) / hitLineHalfWidth).coerceIn(0.88f, 1.15f)
-            val rx = baseNoteRadiusX * scale
+            val cx = getHighwayX(uCenter, hitLineY)
+            val rx = baseNoteRadiusX
             val ry = rx * 0.62f
 
-            // Dudukan bawah gelap 3D
-            paint.style = Paint.Style.FILL
-            paint.color = Color.parseColor("#0D1017")
-            canvas.drawOval(cx - rx * 1.14f, targetY - ry * 1.14f + 7f, cx + rx * 1.14f, targetY + ry * 1.14f + 7f, paint)
-
-            // Cincin warna luar tebal
-            paint.color = laneColors[lane]
-            canvas.drawOval(cx - rx * 1.05f, targetY - ry * 1.05f, cx + rx * 1.05f, targetY + ry * 1.05f, paint)
-
-            // Cincin metalik perak di tengah
-            paint.color = Color.parseColor("#CFD8DC")
-            canvas.drawOval(cx - rx * 0.80f, targetY - ry * 0.80f, cx + rx * 0.80f, targetY + ry * 0.80f, paint)
-
-            // Pad dalam tombol (menyala terang saat ditekan, gelap mengilap saat idle)
-            if (lanePressed[lane]) {
-                paint.color = Color.WHITE
-                canvas.drawOval(cx - rx * 0.66f, targetY - ry * 0.66f, cx + rx * 0.66f, targetY + ry * 0.66f, paint)
-            } else {
-                paint.color = Color.parseColor("#181C26")
-                canvas.drawOval(cx - rx * 0.66f, targetY - ry * 0.66f, cx + rx * 0.66f, targetY + ry * 0.66f, paint)
-
-                // Pantulan cahaya kecil di tengah pad
-                paint.color = laneColors[lane]
-                paint.alpha = 70
-                canvas.drawOval(cx - rx * 0.42f, targetY - ry * 0.42f, cx + rx * 0.42f, targetY + ry * 0.42f, paint)
+            // Kilatan cahaya saat note kena
+            val flash = laneHitFlash[lane]
+            if (flash > 0.02f) {
+                paint.style = Paint.Style.FILL
+                paint.color = if (isStarPowerActive) Color.parseColor("#00E5FF") else laneColors[lane]
+                paint.alpha = (130 * flash).toInt().coerceIn(0, 255)
+                val pulse = 1.15f + (0.28f * flash)
+                canvas.drawOval(cx - rx * pulse, hitLineY - ry * pulse, cx + rx * pulse, hitLineY + ry * pulse, paint)
                 paint.alpha = 255
+            }
+
+            // Cincin luar berwarna
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = 6f
+            paint.color = laneColors[lane]
+            canvas.drawOval(cx - rx, hitLineY - ry, cx + rx, hitLineY + ry, paint)
+
+            // Isi tombol
+            paint.style = Paint.Style.FILL
+            if (lanePressed[lane]) {
+                paint.color = laneColors[lane]
+                paint.alpha = 185
+                canvas.drawOval(cx - rx * 0.85f, hitLineY - ry * 0.85f, cx + rx * 0.85f, hitLineY + ry * 0.85f, paint)
+                paint.alpha = 255
+            } else {
+                paint.color = Color.parseColor("#181D2B")
+                canvas.drawOval(cx - rx * 0.85f, hitLineY - ry * 0.85f, cx + rx * 0.85f, hitLineY + ry * 0.85f, paint)
             }
         }
         paint.style = Paint.Style.FILL
     }
 
-    /**
-     * Efek semburan api di atas fret saat not dipukul atau ditahan (ala Guitar Hero)
-     */
-    private fun drawFretFlames(canvas: Canvas, currentTime: Long) {
-        val flickerPhase = (currentTime % 180L).toFloat() / 180f * (2f * PI.toFloat())
-        for (lane in 0 until 4) {
-            val intensity = laneFlameIntensity[lane]
-            if (intensity <= 0.02f) continue
-
-            val uCenter = (lane + 0.5f) / 4f
-            val targetY = getTargetYForLane(lane)
-            val cx = getHighwayX(uCenter, targetY)
-            val rx = baseNoteRadiusX * 0.95f
-            val flameHeight = (height * 0.19f) * intensity * (0.9f + 0.1f * sin(flickerPhase + lane))
-            val sway = sin(flickerPhase * 1.5f + lane) * (rx * 0.25f)
-
-            val outerFlameColor = if (isStarPowerActive) {
-                Color.parseColor("#00B0FF")
-            } else {
-                Color.parseColor("#FF5722")
-            }
-            val innerFlameColor = if (isStarPowerActive) {
-                Color.parseColor("#E0F7FA")
-            } else {
-                Color.parseColor("#FFEA00")
-            }
-
-            // Lidah api luar
-            flamePath.reset()
-            flamePath.moveTo(cx - rx * 0.85f, targetY)
-            flamePath.quadTo(cx - rx * 0.95f, targetY - flameHeight * 0.45f, cx + sway, targetY - flameHeight)
-            flamePath.quadTo(cx + rx * 0.95f, targetY - flameHeight * 0.45f, cx + rx * 0.85f, targetY)
-            flamePath.close()
-
-            paint.style = Paint.Style.FILL
-            paint.color = outerFlameColor
-            paint.alpha = (225 * intensity).toInt().coerceIn(0, 255)
-            canvas.drawPath(flamePath, paint)
-
-            // Inti api dalam yang lebih terang
-            flamePath.reset()
-            flamePath.moveTo(cx - rx * 0.48f, targetY)
-            flamePath.quadTo(cx - rx * 0.50f, targetY - flameHeight * 0.35f, cx - sway * 0.6f, targetY - flameHeight * 0.72f)
-            flamePath.quadTo(cx + rx * 0.50f, targetY - flameHeight * 0.35f, cx + rx * 0.48f, targetY)
-            flamePath.close()
-
-            paint.color = innerFlameColor
-            paint.alpha = (245 * intensity).toInt().coerceIn(0, 255)
-            canvas.drawPath(flamePath, paint)
-
-            // Kilatan cahaya di dasar fret
-            paint.color = Color.WHITE
-            paint.alpha = (210 * intensity).toInt().coerceIn(0, 255)
-            canvas.drawOval(cx - rx * 0.75f, targetY - rx * 0.38f, cx + rx * 0.75f, targetY + rx * 0.38f, paint)
-            paint.alpha = 255
-        }
-    }
-
-    /**
-     * Menggambar 3D Gem Note ala Guitar Hero (Gem Bulat Berbevel Metalik & Gem Bintang Star Power)
-     */
-    private fun drawGuitarHeroGem(
+    private fun drawTrapezoidNote(
         canvas: Canvas,
         lane: Int,
         y: Float,
-        isStarGem: Boolean,
         alpha: Int = 255
     ) {
         val uCenter = (lane + 0.5f) / 4f
         val cx = getHighwayX(uCenter, y)
-        val scale = (getHalfWidthAtY(y) / hitLineHalfWidth).coerceIn(0.16f, 1.25f)
-        val rx = baseNoteRadiusX * scale * 0.95f
-        val ry = rx * 0.60f
-        val thickness = (11f * scale).coerceAtLeast(2.5f)
+        val scale = (getHalfWidthAtY(y) / hitLineHalfWidth).coerceIn(0.20f, 1.18f)
+        val rx = baseNoteRadiusX * scale * 0.92f
+        val ry = rx * 0.62f
+        val depth = (8f * scale).coerceAtLeast(2f)
 
         paint.style = Paint.Style.FILL
 
-        if (isStarGem) {
-            // Gem Bintang 5-sudut ala Guitar Hero (seperti di referensi gambar)
-            val starRx = rx * 1.22f
-            val starRy = ry * 1.22f
-
-            // Bayangan bawah bintang 3D
-            buildStarPath(gemPath, cx, y + thickness, starRx, starRy)
-            paint.color = laneDarkColors[lane]
-            paint.alpha = alpha
-            canvas.drawPath(gemPath, paint)
-
-            // Badan bintang berwarna
-            buildStarPath(gemPath, cx, y, starRx, starRy)
-            paint.color = laneColors[lane]
-            paint.alpha = alpha
-            canvas.drawPath(gemPath, paint)
-
-            // Garis tepi cyan bercahaya pada gem bintang
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = (3.5f * scale).coerceAtLeast(1.5f)
-            paint.color = Color.parseColor("#00E5FF")
-            paint.alpha = alpha
-            canvas.drawPath(gemPath, paint)
-            paint.style = Paint.Style.FILL
-        } else {
-            // Gem Bulat Klasik Guitar Hero
-            // 1. Dasar 3D gelap
-            paint.color = laneDarkColors[lane]
-            paint.alpha = alpha
-            canvas.drawOval(cx - rx, y - ry + thickness, cx + rx, y + ry + thickness, paint)
-
-            // 2. Badan warna utama gem
-            paint.color = laneColors[lane]
-            paint.alpha = alpha
-            canvas.drawOval(cx - rx, y - ry, cx + rx, y + ry, paint)
-
-            // 3. Bevel cincin metalik
-            paint.color = Color.parseColor("#B0BEC5")
-            paint.alpha = alpha
-            canvas.drawOval(cx - rx * 0.76f, y - ry * 0.76f, cx + rx * 0.76f, y + ry * 0.76f, paint)
-        }
-
-        // 4. Tutup atas putih menyala khas Guitar Hero
-        val capY = y - (thickness * 0.22f)
-        paint.color = if (isStarPowerActive || isStarGem) Color.parseColor("#E0F7FA") else Color.WHITE
+        // Sisi bawah 3D gelap
+        paint.color = laneDarkColors[lane]
         paint.alpha = alpha
-        canvas.drawOval(cx - rx * 0.56f, capY - ry * 0.56f, cx + rx * 0.56f, capY + ry * 0.56f, paint)
+        canvas.drawOval(cx - rx, y - ry + depth, cx + rx, y + ry + depth, paint)
+
+        // Badan warna utama note
+        paint.color = laneColors[lane]
+        paint.alpha = alpha
+        canvas.drawOval(cx - rx, y - ry, cx + rx, y + ry, paint)
+
+        // Pusat cahaya terang di tengah note
+        paint.color = if (isStarPowerActive) Color.parseColor("#E0F7FA") else Color.WHITE
+        paint.alpha = (alpha * 0.88f).toInt().coerceIn(0, 255)
+        canvas.drawOval(cx - rx * 0.52f, y - ry * 0.52f, cx + rx * 0.52f, y + ry * 0.52f, paint)
         paint.alpha = 255
     }
 
-    private fun buildStarPath(path: Path, cx: Float, cy: Float, rx: Float, ry: Float) {
-        path.reset()
-        val points = 5
-        val innerRatio = 0.48f
-        val startAngle = -PI / 2.0
-        for (i in 0 until points * 2) {
-            val angle = startAngle + (i * PI / points)
-            val rScale = if (i % 2 == 0) 1.0f else innerRatio
-            val px = cx + (cos(angle).toFloat() * rx * rScale)
-            val py = cy + (sin(angle).toFloat() * ry * rScale)
-            if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
-        }
-        path.close()
-    }
-
     private fun drawGame(canvas: Canvas) {
-        canvas.drawColor(Color.parseColor("#0B0E17"))
+        canvas.drawColor(Color.parseColor("#0D0F14"))
 
         val currentTime = getCurrentSongTime()
 
-        // 1. Papan fretboard melengkung + senar + 4 tombol fret
-        drawCurvedHighway(canvas, currentTime)
+        // 1. Papan trapesium + 4 tombol bawah
+        drawTrapezoidBoard(canvas, currentTime)
 
-        // 2. Render not & pita sustain 3D
+        // 2. Render not & pita Long Note mengikuti perspektif trapesium
         if (!isRecordMode) {
-            for (idx in notes.indices) {
-                val note = notes[idx]
+            for (note in notes) {
                 if (note.missed) continue
                 if (note.hit && (note.durationMs == 0L || note.holdCompleted)) continue
 
@@ -712,29 +541,27 @@ class GameView(
                 val tailDiff = (note.timeMs + note.durationMs) - currentTime
 
                 if (headDiff <= noteTravelTimeMs && tailDiff >= -goodWindowMs) {
-                    val targetY = getTargetYForLane(note.lane)
-                    val headLinearProgress = 1f - (headDiff.toFloat() / noteTravelTimeMs.toFloat())
-                    val headVisualProgress = headLinearProgress.coerceAtLeast(0f).pow(1.35f)
-                    var headY = headVisualProgress * targetY
-                    if (note.isHolding && headY > targetY) headY = targetY
+                    val headLinear = 1f - (headDiff.toFloat() / noteTravelTimeMs.toFloat())
+                    val headProgress = headLinear.coerceAtLeast(0f).pow(1.22f)
+                    var headY = headProgress * hitLineY
+                    if (note.isHolding && headY > hitLineY) headY = hitLineY
 
                     val uCenter = (note.lane + 0.5f) / 4f
 
-                    // Pita Long Note 3D bercahaya (dengan inti sinar putih mengilap di tengahnya)
+                    // Pita Long Note trapesium
                     if (note.durationMs > 0L) {
-                        val tailLinearProgress = 1f - (tailDiff.toFloat() / noteTravelTimeMs.toFloat())
-                        val tailVisualProgress = tailLinearProgress.coerceAtLeast(0f).pow(1.35f)
-                        val tailY = (tailVisualProgress * targetY).coerceAtMost(headY)
+                        val tailLinear = 1f - (tailDiff.toFloat() / noteTravelTimeMs.toFloat())
+                        val tailProgress = tailLinear.coerceAtLeast(0f).pow(1.22f)
+                        val tailY = (tailProgress * hitLineY).coerceAtMost(headY)
 
                         val headCx = getHighwayX(uCenter, headY)
                         val tailCx = getHighwayX(uCenter, tailY)
-                        val headScale = (getHalfWidthAtY(headY) / hitLineHalfWidth).coerceIn(0.16f, 1.25f)
-                        val tailScale = (getHalfWidthAtY(tailY) / hitLineHalfWidth).coerceIn(0.16f, 1.25f)
+                        val headScale = (getHalfWidthAtY(headY) / hitLineHalfWidth).coerceIn(0.20f, 1.18f)
+                        val tailScale = (getHalfWidthAtY(tailY) / hitLineHalfWidth).coerceIn(0.20f, 1.18f)
 
                         val headHalfBar = baseNoteRadiusX * headScale * 0.34f
                         val tailHalfBar = baseNoteRadiusX * tailScale * 0.34f
 
-                        // Lapisan luar pita berwarna
                         holdRibbonPath.reset()
                         holdRibbonPath.moveTo(headCx - headHalfBar, headY)
                         holdRibbonPath.lineTo(tailCx - tailHalfBar, tailY)
@@ -744,27 +571,11 @@ class GameView(
 
                         paint.style = Paint.Style.FILL
                         paint.color = laneColors[note.lane]
-                        paint.alpha = if (note.isHolding) 240 else 175
-                        canvas.drawPath(holdRibbonPath, paint)
-
-                        // Inti kilau putih di tengah pita (efek tabung neon 3D)
-                        val headCore = headHalfBar * 0.38f
-                        val tailCore = tailHalfBar * 0.38f
-                        holdRibbonPath.reset()
-                        holdRibbonPath.moveTo(headCx - headCore, headY)
-                        holdRibbonPath.lineTo(tailCx - tailCore, tailY)
-                        holdRibbonPath.lineTo(tailCx + tailCore, tailY)
-                        holdRibbonPath.lineTo(headCx + headCore, headY)
-                        holdRibbonPath.close()
-
-                        paint.color = Color.WHITE
-                        paint.alpha = if (note.isHolding) 220 else 145
+                        paint.alpha = if (note.isHolding) 235 else 165
                         canvas.drawPath(holdRibbonPath, paint)
                         paint.alpha = 255
 
-                        // Ujung bulat ekor Long Note
                         val tailRy = tailHalfBar * 0.62f
-                        paint.color = laneColors[note.lane]
                         canvas.drawOval(
                             tailCx - tailHalfBar,
                             tailY - tailRy,
@@ -774,35 +585,32 @@ class GameView(
                         )
                     }
 
-                    // Setiap kelipatan 10 not (atau saat Star Power 2x aktif) tampil sebagai Gem Bintang!
-                    val isStarGem = isStarPowerActive || ((idx + 1) % 10 == 0)
-                    drawGuitarHeroGem(canvas, note.lane, headY, isStarGem)
+                    drawTrapezoidNote(canvas, note.lane, headY)
                 }
             }
         } else {
-            // Visual pita tahan saat Mode Rekam
+            // Visual saat Mode Rekam
             for (lane in 0 until 4) {
                 if (lanePressed[lane] && recordPressStartTime[lane] >= 0L) {
                     val holdElapsed = currentTime - recordPressStartTime[lane]
-                    val targetY = getTargetYForLane(lane)
-                    val topY = (targetY - (holdElapsed * 0.5f)).coerceAtLeast(40f)
+                    val topY = (hitLineY - (holdElapsed * 0.5f)).coerceAtLeast(40f)
                     val uCenter = (lane + 0.5f) / 4f
 
-                    val botCx = getHighwayX(uCenter, targetY)
+                    val botCx = getHighwayX(uCenter, hitLineY)
                     val topCx = getHighwayX(uCenter, topY)
                     val botHalf = baseNoteRadiusX * 0.34f
                     val topHalf = baseNoteRadiusX * (getHalfWidthAtY(topY) / hitLineHalfWidth).coerceIn(0.2f, 1f) * 0.34f
 
                     holdRibbonPath.reset()
-                    holdRibbonPath.moveTo(botCx - botHalf, targetY)
+                    holdRibbonPath.moveTo(botCx - botHalf, hitLineY)
                     holdRibbonPath.lineTo(topCx - topHalf, topY)
                     holdRibbonPath.lineTo(topCx + topHalf, topY)
-                    holdRibbonPath.lineTo(botCx + botHalf, targetY)
+                    holdRibbonPath.lineTo(botCx + botHalf, hitLineY)
                     holdRibbonPath.close()
 
                     paint.style = Paint.Style.FILL
                     paint.color = laneColors[lane]
-                    paint.alpha = 190
+                    paint.alpha = 185
                     canvas.drawPath(holdRibbonPath, paint)
                     paint.alpha = 255
                 }
@@ -811,18 +619,14 @@ class GameView(
             for (rec in recordedNotes) {
                 val elapsed = currentTime - (rec.timeMs + rec.durationMs)
                 if (elapsed in 0..500) {
-                    val targetY = getTargetYForLane(rec.lane)
-                    val noteY = (targetY - (elapsed * 0.65f)).coerceAtLeast(20f)
+                    val noteY = (hitLineY - (elapsed * 0.65f)).coerceAtLeast(20f)
                     val alpha = (255 * (1f - elapsed / 500f)).toInt().coerceIn(0, 255)
-                    drawGuitarHeroGem(canvas, rec.lane, noteY, isStarGem = false, alpha = alpha)
+                    drawTrapezoidNote(canvas, rec.lane, noteY, alpha = alpha)
                 }
             }
         }
 
-        // 3. Semburan api di fret saat not dipukul/ditahan
-        drawFretFlames(canvas, currentTime)
-
-        // 4. HUD Sisi Kiri (Score, High Score, Akurasi %, Rank, Combo & Star Power)
+        // 3. HUD Sisi Kiri (Score, High Score, Akurasi %, Rank, Combo & Star Power)
         paint.textAlign = Paint.Align.LEFT
         paint.typeface = Typeface.DEFAULT_BOLD
 
@@ -835,7 +639,6 @@ class GameView(
             canvas.drawText("Tap = Biasa", 32f, 108f, paint)
             canvas.drawText("Tahan = Long", 32f, 140f, paint)
         } else {
-            // Score
             paint.color = Color.LTGRAY
             paint.textSize = 22f
             canvas.drawText("SCORE", 30f, 44f, paint)
@@ -844,14 +647,12 @@ class GameView(
             paint.textSize = 40f
             canvas.drawText("$score", 30f, 84f, paint)
 
-            // High Score
             paint.color = Color.parseColor("#FFD740")
             paint.textSize = 22f
             canvas.drawText("BEST: $highScore", 30f, 116f, paint)
 
-            // Akurasi (%) & Rank
             val liveAcc = getLiveAccuracy()
-            val liveRank = calculateRank(liveAcc, missCount, max(1, perfectCount + goodCount + missCount))
+            val liveRank = BeatAnalyzer.calculateRank(liveAcc, missCount, max(1, perfectCount + goodCount + missCount))
             paint.color = Color.WHITE
             paint.textSize = 23f
             canvas.drawText(String.format("ACC: %.1f%%", liveAcc), 30f, 148f, paint)
@@ -860,7 +661,6 @@ class GameView(
             paint.textSize = 28f
             canvas.drawText("RANK $liveRank", 30f, 182f, paint)
 
-            // Combo / 2x Multiplier
             if (isStarPowerActive) {
                 paint.color = Color.parseColor("#00E5FF")
                 paint.textSize = 25f
@@ -874,7 +674,7 @@ class GameView(
             drawStarPowerWidget(canvas)
         }
 
-        // 5. HUD Sisi Kanan
+        // 4. HUD Sisi Kanan
         paint.textAlign = Paint.Align.RIGHT
         paint.color = Color.parseColor("#FFD740")
         paint.textSize = 34f
@@ -886,7 +686,7 @@ class GameView(
             canvas.drawText("[ SIMPAN ]", width - 30f, 134f, paint)
         }
 
-        // 6. Hitung mundur 3 - 2 - 1 - GO!
+        // 5. Hitung mundur 3 - 2 - 1 - GO!
         if (isCountingDown) {
             val elapsed = if (isPaused) {
                 countdownPausedElapsedMs
@@ -916,20 +716,20 @@ class GameView(
             }
         }
 
-        // 7. Teks Judgement di atas papan pukul
+        // 6. Teks Judgement
         if (judgementAlpha > 0 && !isRecordMode) {
             paint.textAlign = Paint.Align.CENTER
             paint.color = lastJudgementColor
             paint.alpha = judgementAlpha
             paint.textSize = 46f
-            canvas.drawText(lastJudgement, centerX, hitLineBaseY - (height * 0.17f), paint)
+            canvas.drawText(lastJudgement, centerX, hitLineY - (height * 0.17f), paint)
             paint.alpha = 255
             if (!isPaused) {
                 judgementAlpha = (judgementAlpha - 12).coerceAtLeast(0)
             }
         }
 
-        // 8. Overlay gelap saat Pause
+        // 7. Overlay gelap saat Pause
         if (isPaused) {
             paint.style = Paint.Style.FILL
             paint.color = Color.argb(145, 0, 0, 0)
@@ -938,12 +738,11 @@ class GameView(
     }
 
     private fun drawStarPowerWidget(canvas: Canvas) {
-        // Ditempatkan di sisi kiri-tengah agar tidak bertabrakan dengan bagian bawah papan yang diperlebar
         val barTop = height * 0.54f
         val barBottom = barTop + 24f
         val leftEdgeAtBar = centerX - getHalfWidthAtY(barBottom)
         val barLeft = 30f
-        val barRight = (leftEdgeAtBar - 20f).coerceIn(155f, 275f)
+        val barRight = (leftEdgeAtBar - 24f).coerceIn(155f, 275f)
 
         val progress = if (isStarPowerActive) {
             (starPowerRemainingMs / starPowerDurationMs).coerceIn(0f, 1f)
@@ -983,7 +782,7 @@ class GameView(
     }
 
     private fun getLaneFromTouch(x: Float, y: Float): Int {
-        val refY = y.coerceAtLeast(hitLineBaseY * 0.92f)
+        val refY = y.coerceAtLeast(hitLineY * 0.90f)
         val halfW = getHalfWidthAtY(refY)
         val left = centerX - halfW
         val laneW = (halfW * 2f) / 4f
@@ -1048,7 +847,7 @@ class GameView(
             val currentTime = getCurrentSongTime().coerceAtLeast(0L)
             if (recordPressStartTime[lane] < 0L) {
                 recordPressStartTime[lane] = currentTime
-                laneFlameIntensity[lane] = 0.9f
+                laneHitFlash[lane] = 0.85f
                 triggerHaptic(18L)
             }
             return
@@ -1064,7 +863,7 @@ class GameView(
             if (targetNote.durationMs > 0L) {
                 targetNote.isHolding = true
             }
-            laneFlameIntensity[lane] = 1.0f
+            laneHitFlash[lane] = 1.0f
             triggerHaptic(18L)
 
             val wasAlreadyActive = isStarPowerActive
@@ -1134,7 +933,7 @@ class GameView(
             } else null
 
             val finalAcc = getFinalAccuracy()
-            val finalRank = calculateRank(finalAcc, missCount, notes.size)
+            val finalRank = BeatAnalyzer.calculateRank(finalAcc, missCount, notes.size)
 
             val result = GameResult(
                 score = score,
