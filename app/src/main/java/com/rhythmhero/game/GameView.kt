@@ -40,6 +40,13 @@ class GameView(
     private var countdownPausedElapsedMs = 0L
     private var goFlashAlpha = 0
 
+    // Sistem Star Power 2x (0.0f .. 1.0f)
+    private var starPowerCharge = 0f
+    private var isStarPowerActive = false
+    private val starPowerDurationMs = 8000f // 8 detik penuh saat 100%
+    private var lastFrameRealTimeMs = 0L
+    private val starPowerBtnRect = RectF()
+
     private val laneColors = intArrayOf(
         Color.parseColor("#00E676"), // Hijau
         Color.parseColor("#FF1744"), // Merah
@@ -81,6 +88,7 @@ class GameView(
             startAudioAndLoop()
         } else if (!isRunning) {
             isRunning = true
+            lastFrameRealTimeMs = SystemClock.elapsedRealtime()
             gameThread = Thread(this)
             gameThread?.start()
         }
@@ -93,6 +101,10 @@ class GameView(
         laneWidth = boardWidth / 4f
         hitLineY = h * 0.82f
         noteRadius = min(laneWidth * 0.33f, h * 0.085f)
+
+        // Area tombol Star Power di panel kiri bawah
+        val btnRight = (boardLeft - 24f).coerceAtLeast(240f)
+        starPowerBtnRect.set(32f, h * 0.56f, btnRight, h * 0.82f)
     }
 
     private fun startAudioAndLoop() {
@@ -113,6 +125,7 @@ class GameView(
         isCountingDown = true
         countdownStartTimeMs = SystemClock.elapsedRealtime()
         countdownPausedElapsedMs = 0L
+        lastFrameRealTimeMs = SystemClock.elapsedRealtime()
 
         gameThread = Thread(this)
         gameThread?.start()
@@ -152,13 +165,15 @@ class GameView(
 
     fun resumeGame() {
         if (!isRunning || !isPaused) return
+        val now = SystemClock.elapsedRealtime()
         if (isCountingDown) {
-            countdownStartTimeMs = SystemClock.elapsedRealtime() - countdownPausedElapsedMs
+            countdownStartTimeMs = now - countdownPausedElapsedMs
         } else {
             try {
                 mediaPlayer?.start()
             } catch (_: Exception) {}
         }
+        lastFrameRealTimeMs = now
         isPaused = false
     }
 
@@ -169,8 +184,12 @@ class GameView(
             try {
                 canvas = holder.lockCanvas()
                 if (canvas != null) {
+                    val now = SystemClock.elapsedRealtime()
+                    val dtMs = (now - lastFrameRealTimeMs).coerceIn(0L, 100L)
+                    lastFrameRealTimeMs = now
+
                     if (!isPaused) {
-                        update()
+                        update(dtMs)
                     }
                     drawGame(canvas)
                 }
@@ -206,18 +225,27 @@ class GameView(
         return rawPos + audioOffsetMs
     }
 
-    private fun triggerHaptic() {
+    private fun triggerHaptic(durationMs: Long = 18L) {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                vibrator?.vibrate(VibrationEffect.createOneShot(18, VibrationEffect.DEFAULT_AMPLITUDE))
+                vibrator?.vibrate(VibrationEffect.createOneShot(durationMs, VibrationEffect.DEFAULT_AMPLITUDE))
             } else {
                 @Suppress("DEPRECATION")
-                vibrator?.vibrate(18)
+                vibrator?.vibrate(durationMs)
             }
         } catch (_: Exception) {}
     }
 
-    private fun update() {
+    private fun activateStarPower() {
+        if (isRecordMode || isCountingDown || isStarPowerActive) return
+        if (starPowerCharge >= 0.50f) {
+            isStarPowerActive = true
+            triggerHaptic(45L)
+            showJudgement("★ STAR POWER 2X! ★", Color.parseColor("#00E5FF"))
+        }
+    }
+
+    private fun update(dtMs: Long) {
         if (isCountingDown) {
             val elapsed = SystemClock.elapsedRealtime() - countdownStartTimeMs
             if (elapsed >= countdownDurationMs) {
@@ -232,6 +260,17 @@ class GameView(
         }
 
         if (isRecordMode) return
+
+        // Kurangi energi Star Power secara bertahap saat aktif
+        if (isStarPowerActive && !isCountingDown) {
+            starPowerCharge -= (dtMs.toFloat() / starPowerDurationMs)
+            if (starPowerCharge <= 0f) {
+                starPowerCharge = 0f
+                isStarPowerActive = false
+            }
+        }
+
+        val multiplier = if (isStarPowerActive) 2 else 1
         val currentTime = getCurrentSongTime()
 
         for (note in notes) {
@@ -246,8 +285,14 @@ class GameView(
                 if (currentTime >= endTime) {
                     note.isHolding = false
                     note.holdCompleted = true
-                    score += 100
-                    showJudgement("HOLD COMPLETE!", Color.parseColor("#00E676"))
+                    score += 100 * multiplier
+                    if (!isStarPowerActive) {
+                        starPowerCharge = (starPowerCharge + 0.10f).coerceAtMost(1f)
+                    }
+                    showJudgement(
+                        if (isStarPowerActive) "HOLD 2X! +200" else "HOLD COMPLETE!",
+                        Color.parseColor("#00E676")
+                    )
                 } else if (!lanePressed[note.lane]) {
                     note.isHolding = false
                     note.holdCompleted = true
@@ -256,7 +301,7 @@ class GameView(
                         showJudgement("RELEASED EARLY", Color.parseColor("#FF8A80"))
                     }
                 } else {
-                    score += 2
+                    score += 2 * multiplier
                 }
             }
         }
@@ -265,13 +310,13 @@ class GameView(
     private fun drawGame(canvas: Canvas) {
         canvas.drawColor(Color.parseColor("#0D0F14"))
 
-        // Papan jalur di tengah layar
+        // Papan jalur di tengah layar (menyala cyan saat Star Power 2x aktif)
         paint.style = Paint.Style.FILL
-        paint.color = Color.parseColor("#131720")
+        paint.color = if (isStarPowerActive) Color.parseColor("#11212B") else Color.parseColor("#131720")
         canvas.drawRect(boardLeft, 0f, boardRight, height.toFloat(), paint)
 
-        paint.color = Color.parseColor("#2E3546")
-        paint.strokeWidth = 4f
+        paint.color = if (isStarPowerActive) Color.parseColor("#00E5FF") else Color.parseColor("#2E3546")
+        paint.strokeWidth = if (isStarPowerActive) 6f else 4f
         canvas.drawLine(boardLeft, 0f, boardLeft, height.toFloat(), paint)
 
         for (i in 0 until 4) {
@@ -279,14 +324,18 @@ class GameView(
             val right = left + laneWidth
 
             if (lanePressed[i]) {
-                paint.color = laneColors[i]
+                paint.color = if (isStarPowerActive) Color.parseColor("#00E5FF") else laneColors[i]
                 paint.alpha = 55
                 canvas.drawRect(left, 0f, right, height.toFloat(), paint)
                 paint.alpha = 255
             }
 
-            paint.color = if (i == 3) Color.parseColor("#2E3546") else Color.parseColor("#222632")
-            paint.strokeWidth = if (i == 3) 4f else 3f
+            paint.color = when {
+                i == 3 && isStarPowerActive -> Color.parseColor("#00E5FF")
+                i == 3 -> Color.parseColor("#2E3546")
+                else -> Color.parseColor("#222632")
+            }
+            paint.strokeWidth = if (i == 3) (if (isStarPowerActive) 6f else 4f) else 3f
             canvas.drawLine(right, 0f, right, height.toFloat(), paint)
 
             val cx = left + (laneWidth / 2f)
@@ -298,9 +347,9 @@ class GameView(
         }
 
         // Garis horizontal target pukul
-        paint.color = Color.WHITE
-        paint.alpha = 90
-        paint.strokeWidth = 4f
+        paint.color = if (isStarPowerActive) Color.parseColor("#00E5FF") else Color.WHITE
+        paint.alpha = if (isStarPowerActive) 180 else 90
+        paint.strokeWidth = if (isStarPowerActive) 6f else 4f
         canvas.drawLine(boardLeft, hitLineY, boardRight, hitLineY, paint)
         paint.alpha = 255
 
@@ -344,7 +393,7 @@ class GameView(
                     paint.color = laneColors[note.lane]
                     canvas.drawCircle(cx, headY, r, paint)
 
-                    paint.color = Color.WHITE
+                    paint.color = if (isStarPowerActive) Color.parseColor("#E0F7FA") else Color.WHITE
                     canvas.drawCircle(cx, headY, r * 0.42f, paint)
                 }
             }
@@ -374,10 +423,10 @@ class GameView(
             }
         }
 
-        // HUD Sisi Kiri
+        // HUD Sisi Kiri (Skor, Combo & Star Power 2x)
         paint.textAlign = Paint.Align.LEFT
         paint.color = Color.WHITE
-        paint.textSize = 40f
+        paint.textSize = 36f
         paint.typeface = Typeface.DEFAULT_BOLD
 
         if (isRecordMode) {
@@ -388,16 +437,23 @@ class GameView(
             canvas.drawText("Tap = Biasa", 36f, 118f, paint)
             canvas.drawText("Tahan = Long", 36f, 152f, paint)
         } else {
-            canvas.drawText("SCORE", 36f, 68f, paint)
-            paint.color = Color.parseColor("#00E676")
-            paint.textSize = 46f
-            canvas.drawText("$score", 36f, 120f, paint)
+            canvas.drawText("SCORE", 36f, 62f, paint)
+            paint.color = if (isStarPowerActive) Color.parseColor("#00E5FF") else Color.parseColor("#00E676")
+            paint.textSize = 44f
+            canvas.drawText("$score", 36f, 110f, paint)
 
-            if (combo > 1) {
+            if (isStarPowerActive) {
+                paint.color = Color.parseColor("#00E5FF")
+                paint.textSize = 30f
+                canvas.drawText("★ 2X MULTIPLIER", 36f, 152f, paint)
+            } else if (combo > 1) {
                 paint.color = Color.parseColor("#FFD740")
-                paint.textSize = 36f
-                canvas.drawText("${combo}x COMBO", 36f, 174f, paint)
+                paint.textSize = 32f
+                canvas.drawText("${combo}x COMBO", 36f, 152f, paint)
             }
+
+            // Gambar Meteran & Tombol Star Power 2x di Sisi Kiri
+            drawStarPowerWidget(canvas)
         }
 
         // HUD Sisi Kanan
@@ -412,7 +468,7 @@ class GameView(
             canvas.drawText("[ SIMPAN ]", width - 36f, 145f, paint)
         }
 
-        // Hitung mundur 3 - 2 - 1 - GO! di tengah layar
+        // Hitung mundur 3 - 2 - 1 - GO!
         if (isCountingDown) {
             val elapsed = if (isPaused) {
                 countdownPausedElapsedMs
@@ -447,7 +503,7 @@ class GameView(
             paint.textAlign = Paint.Align.CENTER
             paint.color = lastJudgementColor
             paint.alpha = judgementAlpha
-            paint.textSize = 54f
+            paint.textSize = 50f
             canvas.drawText(lastJudgement, width / 2f, hitLineY - (height * 0.24f), paint)
             paint.alpha = 255
             if (!isPaused) {
@@ -460,6 +516,68 @@ class GameView(
             paint.style = Paint.Style.FILL
             paint.color = Color.argb(145, 0, 0, 0)
             canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), paint)
+        }
+    }
+
+    private fun drawStarPowerWidget(canvas: Canvas) {
+        val barLeft = 36f
+        val barRight = (boardLeft - 28f).coerceAtLeast(220f)
+        val barTop = height * 0.62f
+        val barBottom = barTop + 26f
+        val isReady = starPowerCharge >= 0.50f
+
+        // Label Star Power
+        paint.textAlign = Paint.Align.LEFT
+        paint.textSize = 24f
+        paint.color = when {
+            isStarPowerActive -> Color.parseColor("#00E5FF")
+            isReady -> Color.parseColor("#FFD740")
+            else -> Color.LTGRAY
+        }
+        val pct = (starPowerCharge * 100).toInt()
+        canvas.drawText("STAR POWER ($pct%)", barLeft, barTop - 12f, paint)
+
+        // Background bar
+        paint.style = Paint.Style.FILL
+        paint.color = Color.parseColor("#1E2433")
+        canvas.drawRoundRect(barLeft, barTop, barRight, barBottom, 12f, 12f, paint)
+
+        // Isi bar
+        val fillRight = barLeft + ((barRight - barLeft) * starPowerCharge.coerceIn(0f, 1f))
+        if (fillRight > barLeft) {
+            paint.color = if (isStarPowerActive || isReady) {
+                Color.parseColor("#00E5FF")
+            } else {
+                Color.parseColor("#4FC3F7")
+            }
+            canvas.drawRoundRect(barLeft, barTop, fillRight, barBottom, 12f, 12f, paint)
+        }
+
+        // Garis batas 50% siap aktif
+        val halfX = barLeft + ((barRight - barLeft) * 0.5f)
+        paint.color = Color.WHITE
+        paint.strokeWidth = 3f
+        canvas.drawLine(halfX, barTop, halfX, barBottom, paint)
+
+        // Tombol Aktivasi saat >= 50%
+        if (isReady && !isStarPowerActive) {
+            val btnTop = barBottom + 16f
+            val btnBottom = btnTop + 56f
+            starPowerBtnRect.set(barLeft, btnTop, barRight, btnBottom)
+
+            paint.style = Paint.Style.FILL
+            paint.color = Color.parseColor("#00E5FF")
+            canvas.drawRoundRect(starPowerBtnRect, 14f, 14f, paint)
+
+            paint.textAlign = Paint.Align.CENTER
+            paint.color = Color.parseColor("#0D0F14")
+            paint.textSize = 26f
+            canvas.drawText(
+                "★ AKTIFKAN 2X ★",
+                starPowerBtnRect.centerX(),
+                starPowerBtnRect.centerY() + 9f,
+                paint
+            )
         }
     }
 
@@ -477,14 +595,24 @@ class GameView(
             val x = event.getX(pointerIndex)
             val y = event.getY(pointerIndex)
 
+            // Cek tombol [ PAUSE ] di pojok kanan atas
             if (y < 110f && x > width - 260f) {
                 pauseGame()
                 return true
             }
 
+            // Cek tombol [ SIMPAN ] khusus Mode Rekam
             if (isRecordMode && y in 110f..185f && x > width - 260f) {
                 stopGame(completed = true)
                 return true
+            }
+
+            // Cek tap di area kiri luar papan untuk mengaktifkan Star Power 2x dengan mudah
+            if (!isRecordMode && x < boardLeft - 12f && y > 160f) {
+                if (starPowerCharge >= 0.50f && !isStarPowerActive) {
+                    activateStarPower()
+                    return true
+                }
             }
 
             val lane = getLaneFromX(x)
@@ -495,7 +623,11 @@ class GameView(
         if (action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_CANCEL) {
             for (i in 0 until event.pointerCount) {
                 if (action == MotionEvent.ACTION_POINTER_UP && i == pointerIndex) continue
-                val lane = getLaneFromX(event.getX(i))
+                val tx = event.getX(i)
+                val ty = event.getY(i)
+                // Abaikan jari yang sedang menekan area Star Power kiri agar tidak memicu jalur Hijau
+                if (!isRecordMode && tx < boardLeft - 12f && ty > 160f) continue
+                val lane = getLaneFromX(tx)
                 newPressed[lane] = true
             }
         }
@@ -521,12 +653,11 @@ class GameView(
 
     private fun handleLaneDown(lane: Int) {
         if (isRecordMode) {
-            // Jangan rekam ketukan selama masa hitung mundur 3 detik
             if (isCountingDown) return
             val currentTime = getCurrentSongTime().coerceAtLeast(0L)
             if (recordPressStartTime[lane] < 0L) {
                 recordPressStartTime[lane] = currentTime
-                triggerHaptic()
+                triggerHaptic(18L)
             }
             return
         }
@@ -541,17 +672,31 @@ class GameView(
             if (targetNote.durationMs > 0L) {
                 targetNote.isHolding = true
             }
-            triggerHaptic()
+            triggerHaptic(18L)
 
+            val multiplier = if (isStarPowerActive) 2 else 1
             val diff = abs(targetNote.timeMs - currentTime)
+
             if (diff <= perfectWindowMs) {
-                score += 100 + (combo * 5)
+                score += (100 + (combo * 5)) * multiplier
                 combo++
-                showJudgement("PERFECT!", Color.parseColor("#00E676"))
+                if (!isStarPowerActive) {
+                    starPowerCharge = (starPowerCharge + 0.08f).coerceAtMost(1f)
+                }
+                showJudgement(
+                    if (isStarPowerActive) "PERFECT 2X!" else "PERFECT!",
+                    if (isStarPowerActive) Color.parseColor("#00E5FF") else Color.parseColor("#00E676")
+                )
             } else {
-                score += 50 + (combo * 2)
+                score += (50 + (combo * 2)) * multiplier
                 combo++
-                showJudgement("GOOD", Color.parseColor("#00B0FF"))
+                if (!isStarPowerActive) {
+                    starPowerCharge = (starPowerCharge + 0.03f).coerceAtMost(1f)
+                }
+                showJudgement(
+                    if (isStarPowerActive) "GOOD 2X" else "GOOD",
+                    Color.parseColor("#00B0FF")
+                )
             }
             if (combo > maxCombo) maxCombo = combo
         }
