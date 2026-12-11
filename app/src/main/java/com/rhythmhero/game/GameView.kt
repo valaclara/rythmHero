@@ -11,6 +11,7 @@ import android.os.Vibrator
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -34,6 +35,7 @@ class GameView(
     @Volatile private var isRunning = false
     @Volatile private var isPaused = false
     private var mediaPlayer: MediaPlayer? = null
+    private val stemPlayers = mutableListOf<MediaPlayer>()
     private val vibrator = context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
 
     // Jeda persiapan 3 detik sebelum lagu dimulai
@@ -141,12 +143,41 @@ class GameView(
 
     private fun startAudioAndLoop() {
         try {
-            mediaPlayer = MediaPlayer().apply {
+            val mainPlayer = MediaPlayer().apply {
                 setDataSource(context, audioUri)
                 prepare()
-                setOnCompletionListener {
-                    stopGame(completed = true)
+            }
+            mediaPlayer = mainPlayer
+
+            val allPlayers = mutableListOf(mainPlayer)
+
+            // Muat file audio stem pendamping jika berasal dari impor .sng
+            if (audioUri.scheme == "file") {
+                val mainFile = audioUri.path?.let { File(it) }
+                val parentDir = mainFile?.parentFile
+                if (parentDir != null && parentDir.parentFile?.name == "sng_songs") {
+                    parentDir.listFiles()?.forEach { sibling ->
+                        if (sibling.isFile && sibling.absolutePath != mainFile.absolutePath) {
+                            try {
+                                val sp = MediaPlayer().apply {
+                                    setDataSource(sibling.absolutePath)
+                                    prepare()
+                                }
+                                stemPlayers.add(sp)
+                                allPlayers.add(sp)
+                            } catch (_: Exception) {}
+                        }
+                    }
                 }
+            }
+
+            // Pasang listener selesai pada trek audio yang durasinya paling panjang
+            val longestPlayer = allPlayers.maxByOrNull {
+                try { it.duration } catch (_: Exception) { 0 }
+            } ?: mainPlayer
+
+            longestPlayer.setOnCompletionListener {
+                stopGame(completed = true)
             }
         } catch (e: Exception) {
             e.printStackTrace()
@@ -177,6 +208,11 @@ class GameView(
                     mediaPlayer?.pause()
                 }
             } catch (_: Exception) {}
+            stemPlayers.forEach {
+                try {
+                    if (it.isPlaying) it.pause()
+                } catch (_: Exception) {}
+            }
         }
 
         if (isRecordMode) {
@@ -204,6 +240,11 @@ class GameView(
             try {
                 mediaPlayer?.start()
             } catch (_: Exception) {}
+            stemPlayers.forEach {
+                try {
+                    it.start()
+                } catch (_: Exception) {}
+            }
         }
         lastFrameRealTimeMs = now
         isPaused = false
@@ -321,6 +362,11 @@ class GameView(
                     mediaPlayer?.start()
                 } catch (e: Exception) {
                     e.printStackTrace()
+                }
+                stemPlayers.forEach {
+                    try {
+                        it.start()
+                    } catch (_: Exception) {}
                 }
             }
         }
@@ -926,6 +972,14 @@ class GameView(
             mediaPlayer?.release()
         } catch (_: Exception) {}
         mediaPlayer = null
+
+        stemPlayers.forEach {
+            try {
+                it.stop()
+                it.release()
+            } catch (_: Exception) {}
+        }
+        stemPlayers.clear()
 
         if (completed) {
             val finalRecorded = if (isRecordMode) {

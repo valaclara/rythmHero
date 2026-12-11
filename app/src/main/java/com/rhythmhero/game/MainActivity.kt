@@ -14,6 +14,7 @@ import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import java.io.File
 import kotlin.concurrent.thread
 
 class MainActivity : AppCompatActivity() {
@@ -44,6 +45,15 @@ class MainActivity : AppCompatActivity() {
                 "AUTO" -> startAutoBeatMode(uri, songTitle)
                 "RECORD" -> startRecordMode(uri, songTitle)
             }
+        }
+    }
+
+    private val sngPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val uri = result.data?.data ?: return@registerForActivityResult
+            importSngFile(uri)
         }
     }
 
@@ -119,7 +129,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val subtitle = TextView(this).apply {
-            text = "v1.4 • GH 3D Gems • High Score, Akurasi & Rank"
+            text = "v1.5 • GH 3D Gems • Import .SNG Clone Hero (4 Fret)"
             textSize = 13f
             setTextColor(Color.LTGRAY)
             gravity = Gravity.CENTER
@@ -149,9 +159,25 @@ class MainActivity : AppCompatActivity() {
         actionRow.addView(btnRecordBeat)
         actionRow.addView(btnAutoBeat)
 
+        val btnImportSng = createButton("+ IMPORT .SNG (CLONE HERO 4 FRET)", "#FFD740", "#0D0F14") {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+            }
+            sngPickerLauncher.launch(intent)
+        }.apply {
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            lp.setMargins(0, 14, 0, 0)
+            layoutParams = lp
+        }
+
         root.addView(title)
         root.addView(subtitle)
         root.addView(actionRow)
+        root.addView(btnImportSng)
 
         val settingsBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -222,7 +248,7 @@ class MainActivity : AppCompatActivity() {
         val savedSongs = BeatAnalyzer.getSavedSongs(this)
         if (savedSongs.isEmpty()) {
             val emptyLabel = TextView(this).apply {
-                text = "Belum ada lagu tersimpan.\nRekam beat atau buat Auto-Beat untuk menyimpannya di sini otomatis."
+                text = "Belum ada lagu tersimpan.\nRekam beat, buat Auto-Beat, atau Import file .sng Clone Hero untuk menyimpannya di sini."
                 textSize = 13f
                 setTextColor(Color.GRAY)
                 setPadding(24, 28, 24, 28)
@@ -327,6 +353,18 @@ class MainActivity : AppCompatActivity() {
                     .setTitle("Hapus Lagu?")
                     .setMessage("Hapus '${song.title}' dari daftar tersimpan?")
                     .setPositiveButton("Hapus") { _, _ ->
+                        val stillUsedByOtherDiff = BeatAnalyzer.getSavedSongs(this@MainActivity)
+                            .any { it.id != song.id && it.uriString == song.uriString }
+                        if (!stillUsedByOtherDiff) {
+                            val parsedUri = Uri.parse(song.uriString)
+                            if (parsedUri.scheme == "file") {
+                                parsedUri.path?.let { path ->
+                                    File(path).parentFile?.takeIf {
+                                        it.parentFile?.name == "sng_songs"
+                                    }?.deleteRecursively()
+                                }
+                            }
+                        }
                         BeatAnalyzer.deleteSavedSong(this@MainActivity, song.id)
                         showMainMenu()
                     }
@@ -486,6 +524,57 @@ class MainActivity : AppCompatActivity() {
             isRecordMode = true,
             notes = mutableListOf()
         )
+    }
+
+    private fun importSngFile(uri: Uri) {
+        val loadingDialog = AlertDialog.Builder(this)
+            .setTitle("Membaca File .sng...")
+            .setMessage("Mengekstrak audio & mengonversi chart ke 4 fret...")
+            .setCancelable(false)
+            .show()
+
+        thread {
+            val parsed = SngImporter.parseAndExtractSng(this, uri)
+            runOnUiThread {
+                loadingDialog.dismiss()
+                if (parsed == null) {
+                    Toast.makeText(
+                        this,
+                        "Gagal membaca file .sng. Pastikan file valid & berisi chart/audio.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@runOnUiThread
+                }
+
+                val availableDiffs = parsed.difficulties.keys.toList()
+                val diffLabels = availableDiffs.map { diff ->
+                    "$diff (${parsed.difficulties[diff]?.size ?: 0} not)"
+                }.toTypedArray()
+
+                AlertDialog.Builder(this)
+                    .setTitle("Pilih Tingkat Kesulitan (${parsed.title})")
+                    .setItems(diffLabels) { _, which ->
+                        val chosenDiff = availableDiffs[which]
+                        val notes = parsed.difficulties[chosenDiff] ?: return@setItems
+                        val savedTitle = "${parsed.title} [SNG - $chosenDiff]"
+                        val savedSong = BeatAnalyzer.saveSongWithBeatmap(
+                            this,
+                            savedTitle,
+                            parsed.primaryAudioUri,
+                            notes
+                        )
+                        launchGameView(
+                            uri = parsed.primaryAudioUri,
+                            songTitle = savedTitle,
+                            songId = savedSong.id,
+                            savedHighScore = savedSong.highScore,
+                            isRecordMode = false,
+                            notes = notes
+                        )
+                    }
+                    .show()
+            }
+        }
     }
 
     private fun showPauseDialog(
