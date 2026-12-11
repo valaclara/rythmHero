@@ -37,6 +37,7 @@ private data class RawChartNote(
 object SngImporter {
 
     private val AUDIO_EXTENSIONS = setOf("ogg", "opus", "mp3", "wav", "m4a")
+    private const val MAX_CHART_BYTES = 25_000_000L
 
     fun parseAndExtractSng(context: Context, sngUri: Uri): SngParsedPackage? {
         val tempFile = File(context.cacheDir, "temp_import_${System.currentTimeMillis()}.sng")
@@ -48,7 +49,8 @@ object SngImporter {
             } ?: return null
 
             RandomAccessFile(tempFile, "r").use { raf ->
-                if (raf.length() < 34L) return null
+                val totalFileLen = raf.length()
+                if (totalFileLen < 50L) return null
 
                 val magicBytes = ByteArray(6)
                 raf.readFully(magicBytes)
@@ -62,43 +64,67 @@ object SngImporter {
                 val xorMask = ByteArray(16)
                 raf.readFully(xorMask)
 
-                // 1. Baca Metadata lagu
+                // 1. Baca Metadata Section (diawali 8-byte panjang blok metadata, lalu 8-byte jumlah pasangan)
                 val metadata = mutableMapOf<String, String>()
+                val metadataSectionLen = readInt64LE(raf)
+                if (metadataSectionLen < 8L || metadataSectionLen > totalFileLen) return null
+                val metadataSectionStart = raf.filePointer
+
                 val metadataCount = readInt64LE(raf)
+                if (metadataCount < 0L || metadataCount > 10_000L) return null
+
                 for (i in 0 until metadataCount) {
                     val keyLen = readUInt32LE(raf).toInt()
+                    if (keyLen < 0 || keyLen > 65_536) return null
                     val key = readUtf8(raf, keyLen).lowercase()
+
                     val valLen = readUInt32LE(raf).toInt()
+                    if (valLen < 0 || valLen > 524_288) return null
                     val value = readUtf8(raf, valLen)
                     metadata[key] = value
                 }
+                raf.seek(metadataSectionStart + metadataSectionLen)
 
-                // 2. Baca Daftar File di dalam .sng
+                // 2. Baca File Index Section (diawali 8-byte panjang blok index, lalu 8-byte jumlah file)
                 val entries = mutableListOf<SngEntry>()
+                val fileIndexSectionLen = readInt64LE(raf)
+                if (fileIndexSectionLen < 8L || fileIndexSectionLen > totalFileLen) return null
+                val fileIndexSectionStart = raf.filePointer
+
                 val fileCount = readInt64LE(raf)
+                if (fileCount <= 0L || fileCount > 10_000L) return null
+
                 for (i in 0 until fileCount) {
                     val nameLen = raf.readUnsignedByte()
                     val fileName = readUtf8(raf, nameLen)
                     val fileSize = readInt64LE(raf)
                     val fileOffset = readInt64LE(raf)
+                    if (fileSize < 0L || fileOffset < 0L || fileOffset + fileSize > totalFileLen) {
+                        return null
+                    }
                     entries.add(SngEntry(fileName, fileSize, fileOffset))
                 }
+                raf.seek(fileIndexSectionStart + fileIndexSectionLen)
 
                 val songTitle = metadata["name"]?.takeIf { it.isNotBlank() } ?: "Lagu Clone Hero"
                 val artistName = metadata["artist"]?.takeIf { it.isNotBlank() } ?: ""
                 val displayTitle = if (artistName.isNotEmpty()) "$artistName - $songTitle" else songTitle
 
                 // 3. Parse Chart (prioritas notes.chart, cadangan notes.mid)
-                val chartEntry = entries.firstOrNull { it.name.equals("notes.chart", ignoreCase = true) }
-                val midEntry = entries.firstOrNull { it.name.equals("notes.mid", ignoreCase = true) }
+                val chartEntry = entries.firstOrNull {
+                    it.name.substringAfterLast('/').equals("notes.chart", ignoreCase = true)
+                }
+                val midEntry = entries.firstOrNull {
+                    it.name.substringAfterLast('/').equals("notes.mid", ignoreCase = true)
+                }
 
                 val difficulties: Map<String, MutableList<NoteData>> = when {
-                    chartEntry != null -> {
+                    chartEntry != null && chartEntry.size in 1L..MAX_CHART_BYTES -> {
                         val chartBytes = extractEntryToBytes(raf, chartEntry, xorMask)
                         val chartText = String(chartBytes, StandardCharsets.UTF_8).removePrefix("\uFEFF")
                         parseDotChartTo4Fret(chartText)
                     }
-                    midEntry != null -> {
+                    midEntry != null && midEntry.size in 1L..MAX_CHART_BYTES -> {
                         val midBytes = extractEntryToBytes(raf, midEntry, xorMask)
                         parseDotMidTo4Fret(midBytes)
                     }
@@ -109,9 +135,9 @@ object SngImporter {
 
                 // 4. Ekstrak semua file audio (kecuali preview) ke folder permanen aplikasi
                 val audioEntries = entries.filter { entry ->
-                    val lower = entry.name.lowercase()
-                    val ext = lower.substringAfterLast('.', "")
-                    ext in AUDIO_EXTENSIONS && !lower.startsWith("preview") && !lower.contains("/preview")
+                    val fileNameOnly = entry.name.substringAfterLast('/').lowercase()
+                    val ext = fileNameOnly.substringAfterLast('.', "")
+                    entry.size > 0L && ext in AUDIO_EXTENSIONS && !fileNameOnly.startsWith("preview")
                 }
                 if (audioEntries.isEmpty()) return null
 
@@ -140,8 +166,8 @@ object SngImporter {
                     difficulties = difficulties
                 )
             }
-        } catch (e: Exception) {
-            e.printStackTrace()
+        } catch (t: Throwable) {
+            t.printStackTrace()
             return null
         } finally {
             if (tempFile.exists()) tempFile.delete()
@@ -158,8 +184,8 @@ object SngImporter {
         raf.seek(entry.offset)
         raf.readFully(data)
         for (i in 0 until size) {
-            val mask = (xorMask[i % 16].toInt() and 0xFF) + (i and 0xFF)
-            data[i] = (data[i].toInt() xor (mask and 0xFF)).toByte()
+            val mask = (xorMask[i % 16].toInt() and 0xFF) xor (i and 0xFF)
+            data[i] = (data[i].toInt() xor mask).toByte()
         }
         return data
     }
@@ -183,8 +209,8 @@ object SngImporter {
 
                 for (i in 0 until bytesRead) {
                     val pos = filePos + i
-                    val mask = (xorMask[(pos % 16L).toInt()].toInt() and 0xFF) + (pos and 0xFFL).toInt()
-                    buffer[i] = (buffer[i].toInt() xor (mask and 0xFF)).toByte()
+                    val mask = (xorMask[(pos % 16L).toInt()].toInt() and 0xFF) xor (pos and 0xFFL).toInt()
+                    buffer[i] = (buffer[i].toInt() xor mask).toByte()
                 }
 
                 fos.write(buffer, 0, bytesRead)
